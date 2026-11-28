@@ -13,8 +13,10 @@ recurred?" is a query instead of a memory.
   `schema/migrations/010-defect-regression-count-semantics.sql` (intake, at
   detection — the re-fix writer must not touch it).
 - Intake (this document): `lib/tms/defects.py`.
-- Verification against a deployed fix (#158) and the nightly detector sweep
-  (#159) are **not** part of intake.
+- A verification must carry the sha that proves it:
+  `schema/migrations/011-verification-requires-deployed-sha.sql`.
+- Verification against a deployed fix (#158) is the next PR in this stack; the
+  nightly detector sweep (#159) is **not** part of intake.
 
 ## `record_defect()`
 
@@ -239,6 +241,27 @@ resolved repo=home-portal deployed_sha=ccb83dd5… image=10.89.97.201:30500/home
 $ tms defect deployed-sha palimpsest
 unresolvable repo=palimpsest image=…/palimpsest-api:v1.0.13 reason=tag-unresolved
 ```
+
+## Verification requires a sha (tms#158)
+
+`verified_at` is going to mean **observed running**, and a running observation
+without the commit that was running is an unsupported assertion. Migration 011
+makes the pair indivisible:
+
+```
+CHECK (verified_at IS NULL OR deployed_sha IS NOT NULL)
+```
+
+That is the whole of this document's verification content for now: the verifier
+that resolves the running commit (`lib/tms/defect_deploy.py`) and stamps the two
+columns together (`lib/tms/defect_verify.py`) lands with its own PR on top of
+this constraint. 008's prose ("`deployed_sha` … optional evidence") is
+superseded by 011's column comments; 008 itself is left as the record of what
+#156 shipped.
+
+Applied by: `psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql`.
+Re-runnable: the constraint is added inside a `pg_constraint` guard and the
+comments replace themselves.
 
 ## Adding a producer
 
