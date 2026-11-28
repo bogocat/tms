@@ -72,7 +72,38 @@ tms new              create a GitHub issue (gh issue create wrapper)
 tms import           wrap a legacy c/o/p scratch session as aoe
 tms events           fleet dispatch metrics (issue #53)
 tms defect           file a defect into the register (tms#157)
+tms defect record-merge  record merged_at from a fix PR's merge event (tms#168)
 ```
+
+### tms defect record-merge — the merge fact (tms#168)
+
+```
+tms defect record-merge <defect-id> [--dry-run] [--json]
+tms defect record-merge --pending [--dry-run] [--json]
+```
+
+`defects_v` derives `fixed` from `merged_at IS NOT NULL`, and this is the only
+writer of that column. The fact comes from the fix PR's **merge event** —
+`gh pr view <fix_pr> --json state,mergedAt,mergeCommit`, then a containment
+check (`gh api repos/<org>/<repo>/compare/<mergeCommit.oid>...<default-branch>`
+→ `ahead` or `identical`). A named `fix_pr` is never treated as a merge, and no
+other column moves: not `verified_at`, `deployed_sha`, `regressed_at`, the
+counters, or status.
+
+| arm | fact | write |
+|---|---|---|
+| `merged` | observed, contained merge event | sets `merged_at` |
+| `already-recorded` | the row already holds a stamp | none (no gh call) |
+| `unmerged` | `state=OPEN` | none |
+| `fix-pr-closed` | `state=CLOSED` without merging | none |
+| `unknown` | gh failure, missing PR, absent merge event, containment | none |
+
+`--pending` sweeps every row with `fix_pr IS NOT NULL AND merged_at IS NULL`
+and prints all five counts, zeros included. Exit `0` = every visited row got a
+decided arm; `1` = at least one `unknown` (a gh outage must not be
+success-shaped); `2` = usage, validation or database error. `--dry-run` takes
+the arm and writes nothing. Merge commit, containment and reason are reported
+but not stored — `deployed_sha` belongs to the verifier (#158).
 
 ### tms defect — defect register intake (tms#157)
 

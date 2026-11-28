@@ -146,6 +146,57 @@ the row's identity must name the check that can re-sweep it, and a `manual:`
 hash does not. That is a deliberate cost, not an oversight — see the adoption note
 in `lib/tms/defects.py`.
 
+## Recording the merge fact — `merged_at` (tms#168)
+
+`defects_v` derives `fixed` from `merged_at IS NOT NULL`, and
+`lib/tms/defect_merge.py` is the only writer of that column. The fact comes from
+the fix PR's **merge event** and nowhere else:
+
+```
+gh pr view <fix_pr> --repo <slug> --json state,mergedAt,mergeCommit
+gh api repos/<slug>                          # default_branch
+gh api repos/<slug>/compare/<mergeCommit.oid>...<default_branch>
+```
+
+Containment must be `ahead` or `identical`. Checked against the **merge
+commit**, not the PR's fix commit: a squash-merged PR's head is `diverged` from
+the default branch while its merge commit is contained. A named `fix_pr` is not
+a merge, and neither are the row's `introducing_*` columns nor a commit named in
+the description — the live home-portal row happens to carry the merge commit as
+its `introducing_commit`, which is why the writer's SQL selects a column list
+that excludes them.
+
+```sql
+UPDATE tms_review.escaped_defects SET merged_at = %s
+ WHERE defect_id = %s AND merged_at IS NULL AND fix_pr IS NOT NULL
+RETURNING defect_id
+```
+
+That is the whole write: guarded on `merged_at IS NULL` (idempotent, never
+rewrites a stamp), and the arm is only `merged` when the statement returned a
+row. `merged_at` is GitHub's `mergedAt` string verbatim. Nothing else moves —
+not `verified_at`, `deployed_sha`, `regressed_at`, the counters, or status;
+verification of a deployed fix is #158 and the sweep is #159.
+
+| arm | fact | write |
+|---|---|---|
+| `merged` | observed, contained merge event | sets `merged_at` |
+| `already-recorded` | the row already holds a stamp | none — no gh call at all |
+| `unmerged` | `state=OPEN` | none |
+| `fix-pr-closed` | `state=CLOSED` without merging | none |
+| `unknown` | gh failure, missing PR, absent merge event, containment unproven (`reason` names which) | none |
+
+```bash
+tms defect record-merge <defect-id> [--dry-run] [--json]
+tms defect record-merge --pending [--dry-run] [--json]
+```
+
+`--pending` covers every row with `fix_pr IS NOT NULL AND merged_at IS NULL`
+and prints all five counts, zeros included. Exit `0` = every visited row got a
+decided arm; `1` = at least one `unknown`; `2` = usage, validation or database
+error. A defect with no `fix_pr` has no merge event to resolve: `--pending` skips
+it and an explicit id exits `2`.
+
 ## Adding a producer
 
 1. Choose a detector id (slug) and a signal vocabulary; write the fingerprints
