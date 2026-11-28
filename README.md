@@ -75,6 +75,7 @@ tms defect           file a defect into the register (tms#157)
 tms defect record-merge  record merged_at from a fix PR's merge event (tms#168)
 tms defect deployed-sha  which commit the running pod serves, read-only (tms#158)
 tms defect verify       set deployed_sha + verified_at when the fix is running (tms#158)
+tms defect overdue      file a follow-up when a merged fix never deploys (tms#158)
 ```
 
 ### tms defect deployed-sha — the deploy fact (tms#158)
@@ -171,6 +172,29 @@ usage/validation/DB error. A permanent fact about an app
 — pods up but not running the registered container, so the registry entry is
 wrong, not a rollout) stays `0`. Status stays derived: a verified row reads
 `verified` in `defects_v` because `verified_at` moved.
+
+### tms defect overdue — the bounded wait (tms#158)
+
+```
+tms defect overdue [--window-days N] [--dry-run] [--json]
+```
+
+A fix may sit merged-but-unverified for **7 days** (`--window-days`): the
+legitimate path is ~3 minutes, but a window is what separates "Image Updater is
+slow" from "the deploy did not happen". Past the window, and only when the
+running commit **provably** predates the merge, it files one issue in the app's
+repo naming the app, the expected commit and the running one.
+
+| arm | fact | action |
+|---|---|---|
+| `within-window` | merged less than N days ago | none — no cluster read |
+| `not-deployed` | running commit provably predates the merge | files / `already-filed` / `would-file` |
+| `deploy-unobservable` | the cluster proved nothing | none — unreadable is not failed |
+| `deploy-observed` | the fix *is* running, the row is unstamped | none — the verifier's job |
+
+No database column is written: the defect id in the follow-up's title is the
+dedupe key, so a second run finds its own issue and files nothing. Exit `0` =
+decided, `1` = undecided or a failed filing, `2` = usage/DB error.
 
 ### tms defect record-merge — the merge fact (tms#168)
 

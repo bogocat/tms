@@ -1522,7 +1522,9 @@ case "${1:-}" in
         # writes merged_at only, from the fix PR's observed merge event.
         # deployed-sha: read-only evidence of the commit the running pod
         # serves (tms#158). verify: writes deployed_sha + verified_at when the
-        # running commit carries the merged fix (tms#158).
+        # running commit carries the merged fix (tms#158). overdue: files a
+        # follow-up for a merged fix that is still not serving after a bounded
+        # wait (writes no database column).
         shift
         case "${1:-}" in
             record-merge)
@@ -1539,6 +1541,11 @@ case "${1:-}" in
                 shift
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
                     python3 -m tms.defect_verify "$@"
+                ;;
+            overdue)
+                shift
+                PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
+                    python3 -m tms.defect_overdue "$@"
                 ;;
             *)
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
