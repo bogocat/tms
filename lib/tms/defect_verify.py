@@ -410,6 +410,54 @@ def _merge_reason(fact):
 # ── the verification ────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class DeployState:
+    """The read-only half of verification: does what runs carry the fix?
+
+    ``state`` is :data:`CONTAINS`, :data:`DOES_NOT_CONTAIN`, or one of the
+    verifier's absent arms (:data:`DEPLOY_UNOBSERVABLE`,
+    :data:`MERGE_UNRESOLVED`, :data:`CONTAINMENT_UNPROVEN`). Nothing is written
+    and no row is read — this is the chain both the verifier (which then
+    stamps) and the overdue sweep (which then decides whether to escalate) use,
+    so the two cannot disagree about what the cluster and GitHub said.
+    """
+
+    state: str
+    merge_commit: str | None = None
+    deployed_sha: str | None = None
+    reason: str | None = None
+
+    @property
+    def contains(self):
+        return self.state == CONTAINS
+
+    @property
+    def decided(self):
+        """True when a read proved one of the two answers."""
+        return self.state in (CONTAINS, DOES_NOT_CONTAIN)
+
+
+def resolve_deploy_state(repo, fix_pr, *, kubectl=None, gh=None):
+    """Resolve whether the running commit carries the merge of ``fix_pr``."""
+    gh = gh or _merge._run_gh
+    fact = _merge.resolve_merge_fact(repo, fix_pr, runner=gh)
+    if fact.arm != _merge.MERGED:
+        return DeployState(MERGE_UNRESOLVED, reason=_merge_reason(fact))
+
+    evidence = _deploy.deploy_evidence(
+        repo, kubectl=kubectl or _deploy._run_kubectl, gh=gh)
+    if not evidence.resolved:
+        return DeployState(DEPLOY_UNOBSERVABLE,
+                           merge_commit=fact.merge_commit,
+                           reason=evidence.reason or evidence.arm)
+
+    deployed_sha = evidence.deployed_sha
+    state, reason = containment(repo, fact.merge_commit, deployed_sha,
+                                runner=gh)
+    return DeployState(state, merge_commit=fact.merge_commit,
+                       deployed_sha=deployed_sha, reason=reason)
+
+
 def _record_for_row(row, *, kubectl, gh, dry_run):
     (defect_id, repo, fix_pr, merged_at, verified_at, detector,
      deployed_sha) = row
@@ -433,41 +481,28 @@ def _record_for_row(row, *, kubectl, gh, dry_run):
         return VerifyRecord(MERGE_UNRESOLVED, defect_id, repo, None,
                             reason=NO_FIX_PR, dry_run=dry_run)
 
-    fact = _merge.resolve_merge_fact(repo, fix_pr, runner=gh)
-    if fact.arm != _merge.MERGED:
-        return VerifyRecord(MERGE_UNRESOLVED, defect_id, repo, fix_pr,
-                            reason=_merge_reason(fact), dry_run=dry_run)
-
-    evidence = _deploy.deploy_evidence(repo, kubectl=kubectl, gh=gh)
-    if not evidence.resolved:
-        return VerifyRecord(DEPLOY_UNOBSERVABLE, defect_id, repo, fix_pr,
-                            merge_commit=fact.merge_commit,
-                            reason=evidence.reason or evidence.arm,
-                            dry_run=dry_run)
-
-    deployed_sha = evidence.deployed_sha
-    state, reason = containment(repo, fact.merge_commit, deployed_sha,
-                                runner=gh)
-    if state == CONTAINMENT_UNPROVEN:
-        # Nothing proved either answer. ``diverged`` lands here on purpose: it
-        # proves the merge is not an ancestor of what runs, not that the deploy
-        # did not happen, so it is recorded with its reason and never escalated.
-        return VerifyRecord(CONTAINMENT_UNPROVEN, defect_id, repo, fix_pr,
-                            merge_commit=fact.merge_commit,
-                            deployed_sha=deployed_sha, reason=reason,
-                            dry_run=dry_run)
-    if state == DOES_NOT_CONTAIN:
+    deployed = resolve_deploy_state(repo, fix_pr, kubectl=kubectl, gh=gh)
+    if not deployed.decided:
+        # deploy-unobservable / merge-unresolved / containment-unproven: nothing
+        # proved either answer. ``diverged`` lands here on purpose — it proves
+        # the merge is not an ancestor of what runs, not that the deploy did not
+        # happen — so it is recorded with its reason and never escalated.
+        return VerifyRecord(deployed.state, defect_id, repo, fix_pr,
+                            merge_commit=deployed.merge_commit,
+                            deployed_sha=deployed.deployed_sha,
+                            reason=deployed.reason, dry_run=dry_run)
+    if deployed.state == DOES_NOT_CONTAIN:
         return VerifyRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
-                            merge_commit=fact.merge_commit,
-                            deployed_sha=deployed_sha, reason=reason,
-                            dry_run=dry_run)
+                            merge_commit=deployed.merge_commit,
+                            deployed_sha=deployed.deployed_sha,
+                            reason=deployed.reason, dry_run=dry_run)
 
+    fact_merge, deployed_sha = deployed.merge_commit, deployed.deployed_sha
     verified_at = _iso(_now())
     if dry_run:
         return VerifyRecord(VERIFIED, defect_id, repo, fix_pr,
-                            merge_commit=fact.merge_commit,
-                            deployed_sha=deployed_sha, verified_at=verified_at,
-                            dry_run=True)
+                            merge_commit=fact_merge, deployed_sha=deployed_sha,
+                            verified_at=verified_at, dry_run=True)
     if not _stamp_verification(defect_id, deployed_sha, verified_at):
         # Lost the race to another writer (or the row moved off `fixed`).
         # Report what the row now holds; never claim a write this call did not
@@ -481,9 +516,8 @@ def _record_for_row(row, *, kubectl, gh, dry_run):
                             current[2], deployed_sha=_iso(current[6]),
                             verified_at=_iso(current[4]))
     return VerifyRecord(VERIFIED, defect_id, repo, fix_pr,
-                        merge_commit=fact.merge_commit,
-                        deployed_sha=deployed_sha, verified_at=verified_at,
-                        written=True)
+                        merge_commit=fact_merge, deployed_sha=deployed_sha,
+                        verified_at=verified_at, written=True)
 
 
 def verify_defect(defect_id, *, kubectl=None, gh=None, dry_run=False):

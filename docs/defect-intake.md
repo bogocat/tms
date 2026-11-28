@@ -323,6 +323,37 @@ Re-runnable: the constraint is added inside a `pg_constraint` guard and the
 comments replace themselves. The migration is **not applied to the live table**
 by #158.
 
+## The bounded wait — a fix that never arrives is a defect (tms#158)
+
+`lib/tms/defect_overdue.py` sweeps every merged-but-unverified row with a
+detector and, past a documented window (**7 days**, `--window-days`), files a
+follow-up in the **app's own repo** when the running commit provably does not
+contain the merge. The window is a week because the legitimate path is ~3
+minutes (push → Image Updater → rollout) and a stalled updater or a failed
+`Build-and-Push` should still be caught inside a sprint.
+
+| arm | fact | action |
+|---|---|---|
+| `within-window` | merged less than N days ago | none — no cluster read at all |
+| `not-deployed` | past the window, running commit provably predates the merge | files (or `already-filed` / `would-file`) |
+| `deploy-unobservable` | past the window, the cluster proved nothing | none — an unreadable deployment is not a failed one |
+| `deploy-observed` | what runs *does* contain the merge, but the row is unstamped | none — the verifier's job, reported so a stalled verifier cannot hide here |
+| `merge-unresolved` / `containment-unproven` | undecided | none — exit 1 |
+
+The follow-up names the app, the expected (merged) commit and the running one,
+and carries the defect id in its title. That id **is** the dedupe key: the sweep
+writes no database column at all (AC4: only `deployed_sha`/`verified_at` may
+move, and those belong to the verifier), so a second run finds its own issue by
+listing the app repo's issues and files nothing.
+
+```bash
+tms defect overdue [--window-days N] [--dry-run] [--json]
+```
+
+Exit `0` = every visited row decided, `1` = an undecided arm or a failed filing
+(silence from the filer must not read as "nothing was overdue"), `2` =
+usage/validation/DB error.
+
 ## Adding a producer
 
 1. Choose a detector id (slug) and a signal vocabulary; write the fingerprints

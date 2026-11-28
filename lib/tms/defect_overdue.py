@@ -1,0 +1,455 @@
+"""Bounded wait — a merged fix that never arrives is itself a defect (tms#158 part 3).
+
+A verification (#158 part 2) is a positive fact: the running commit contains the
+merge. Its absence is *not* a fact — ArgoCD Image Updater legitimately takes a
+few minutes, and a stalled updater looks exactly like a slow one from inside a
+single read. So this module waits a documented window, then acts on the one arm
+that is a positive statement of absence: the running commit provably does **not**
+contain the merge commit (``compare`` says ``behind``/``diverged``).
+
+Why the window is a week
+------------------------
+``DEFAULT_WINDOW_DAYS = 7``. The legitimate path is ~3 minutes (image push →
+Image Updater → rollout), so anything under a day is noise; a stalled updater or
+a failed ``Build-and-Push`` should still be caught inside a sprint, so a
+fortnight would be too slow. Seven days gives a week of retries and one weekly
+sweep's worth of slack. It is a CLI flag (``--window-days``), because the right
+number depends on how often this runs, not on this module.
+
+Arms — three outcomes, plus the two outage arms shared with the verifier
+-----------------------------------------------------------------------
+======================  =====================================================
+arm                     fact / action
+======================  =====================================================
+``within-window``       merged less than N days ago — nothing to decide yet
+                        (no cluster read: the clock already answered)
+``not-deployed``        past the window and the running commit provably does
+                        not contain the merge → file a follow-up
+``deploy-unobservable`` past the window but the cluster proved nothing
+                        (unmapped app, moving tag, kubectl down) → no
+                        follow-up: an unreadable deployment is not a failed one
+``deploy-observed``     what runs does contain the merge, but the row carries no
+                        stamp — the verifier's job, not the sweep's (no action;
+                        reported so a stalled verifier cannot hide here)
+``merge-unresolved``    the merge event cannot be re-read → undecided
+``containment-unproven`` the compare API decided neither way → undecided
+======================  =====================================================
+
+Dedupe is on GitHub, not in the register
+----------------------------------------
+
+The sweep watches only rows that **can** be verified: ``merged_at`` set,
+``verified_at`` NULL, and a ``detector``. A detector-less row is permanently
+unverifiable (008), so sweeping it would print the same "unstamped" line every
+run forever — it belongs to #159's detector work, not to this escalator.
+AC4 of #158 says the verification path may write nothing but ``deployed_sha`` /
+``verified_at``, so this sweep writes **no** database column at all — not even a
+"follow-up filed" marker. Instead the follow-up is filed in the app's own repo
+with the defect id in its title, and a second run finds it by listing the repo's
+issues and matching the id. A follow-up that cannot be found is a duplicate
+waiting to happen, so the search is a plain ``issue list`` rather than a
+full-text query whose index we do not control.
+
+The issue names the app and both shas: what merged (the expected commit), what is
+running, how long ago the merge landed, and the register row. Filing is
+``gh issue create --repo <app> --title/--body`` — argv, not a shell, so the body
+cannot be command-substituted.
+
+CLI: ``tms defect overdue [--window-days N] [--dry-run] [--json]``.
+Exit 0 = every visited row got a decided arm; 1 = an undecided arm or a failed
+filing (an outage must not be success-shaped); 2 = usage, validation or DB error.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import sys
+from dataclasses import dataclass
+
+from tms import defect_deploy as _deploy
+from tms import defect_merge as _merge
+from tms import defect_verify as _verify
+from tms import review_eval as _review_eval
+
+# ── vocabulary ───────────────────────────────────────────────────
+
+WITHIN_WINDOW = "within-window"
+NOT_DEPLOYED = _verify.NOT_DEPLOYED
+DEPLOY_UNOBSERVABLE = _verify.DEPLOY_UNOBSERVABLE
+DEPLOY_OBSERVED = "deploy-observed"
+MERGE_UNRESOLVED = _verify.MERGE_UNRESOLVED
+CONTAINMENT_UNPROVEN = _verify.CONTAINMENT_UNPROVEN
+
+#: Ordered so every report prints the same table, zeros included.
+ARMS = (WITHIN_WINDOW, NOT_DEPLOYED, DEPLOY_UNOBSERVABLE, DEPLOY_OBSERVED,
+        MERGE_UNRESOLVED, CONTAINMENT_UNPROVEN)
+
+#: Arms that mean "this run could not decide" — exit status 1.
+UNDECIDED = frozenset({MERGE_UNRESOLVED, CONTAINMENT_UNPROVEN})
+
+#: What happened to the follow-up. ``overdue`` with ``action=none`` is not a
+#: thing: the arm exists because something was to be done about it.
+NONE = "none"
+FILED = "filed"
+ALREADY_FILED = "already-filed"
+WOULD_FILE = "would-file"
+FAILED = "failed"
+
+ACTIONS = (NONE, FILED, ALREADY_FILED, WOULD_FILE, FAILED)
+
+#: A week. See the module docstring for why, and pass ``--window-days`` to
+#: override it — the right number depends on the sweep's cadence.
+DEFAULT_WINDOW_DAYS = 7
+
+#: How many issues of the app repo to scan for an existing follow-up. App repos
+#: carry tens of issues, not thousands; a bound keeps a pathological repo from
+#: turning one sweep into a crawl, and the defect id in the title is what the
+#: match keys on.
+_FOLLOW_UP_SCAN_LIMIT = 200
+
+NO_FIX_PR = "merged-with-no-fix-pr"
+
+_SELECT_PENDING_SQL = """
+    SELECT defect_id, repo, fix_pr, merged_at, verified_at, detector
+      FROM tms_review.escaped_defects
+     WHERE merged_at IS NOT NULL
+       AND verified_at IS NULL
+       AND detector IS NOT NULL
+     ORDER BY merged_at, defect_id
+"""
+
+
+# ── the record ───────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class OverdueRecord:
+    """One merged-but-unverified row, and what the sweep did about it."""
+
+    arm: str
+    defect_id: str
+    repo: str
+    fix_pr: int | None = None
+    merge_commit: str | None = None
+    deployed_sha: str | None = None
+    age_days: int | None = None
+    action: str = NONE
+    issue_number: int | None = None
+    issue_url: str | None = None
+    reason: str | None = None
+    dry_run: bool = False
+
+    def __post_init__(self):
+        if self.arm not in ARMS:
+            raise ValueError(f"arm must be one of {list(ARMS)}, "
+                             f"got {self.arm!r}")
+        if self.action not in ACTIONS:
+            raise ValueError(f"action must be one of {list(ACTIONS)}, "
+                             f"got {self.action!r}")
+        object.__setattr__(self, "defect_id", str(self.defect_id))
+        if self.fix_pr is not None:
+            object.__setattr__(self, "fix_pr", int(self.fix_pr))
+
+    def as_dict(self):
+        return {
+            "arm": self.arm,
+            "defect_id": self.defect_id,
+            "repo": self.repo,
+            "fix_pr": self.fix_pr,
+            "merge_commit": self.merge_commit,
+            "deployed_sha": self.deployed_sha,
+            "age_days": self.age_days,
+            "action": self.action,
+            "issue_number": self.issue_number,
+            "issue_url": self.issue_url,
+            "reason": self.reason,
+            "dry_run": self.dry_run,
+        }
+
+    def __str__(self):
+        parts = [self.arm, f"defect={self.defect_id}", self.repo,
+                 f"fix_pr={self.fix_pr}"]
+        if self.age_days is not None:
+            parts.append(f"age={self.age_days}d")
+        if self.merge_commit:
+            parts.append(f"expected_sha={self.merge_commit[:8]}")
+        if self.deployed_sha:
+            parts.append(f"running_sha={self.deployed_sha[:8]}")
+        if self.reason:
+            parts.append(f"reason={self.reason}")
+        parts.append(f"action={self.action}")
+        if self.issue_number:
+            parts.append(f"issue=#{self.issue_number}")
+        if self.dry_run:
+            parts.append("(dry run — nothing filed)")
+        return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class OverdueRun:
+    """A sweep: one record per candidate row, plus per-arm and per-action counts."""
+
+    records: tuple
+    window_days: int = DEFAULT_WINDOW_DAYS
+    dry_run: bool = False
+
+    def counts(self):
+        counts = {arm: 0 for arm in ARMS}
+        for record in self.records:
+            counts[record.arm] += 1
+        return counts
+
+    def action_counts(self):
+        counts = {action: 0 for action in ACTIONS}
+        for record in self.records:
+            counts[record.action] += 1
+        return counts
+
+    @property
+    def undecided(self):
+        return (sum(1 for r in self.records if r.arm in UNDECIDED)
+                + sum(1 for r in self.records if r.action == FAILED))
+
+    def as_dict(self):
+        return {
+            "window_days": self.window_days,
+            "counts": self.counts(),
+            "actions": self.action_counts(),
+            "records": [record.as_dict() for record in self.records],
+            "dry_run": self.dry_run,
+        }
+
+
+# ── helpers ──────────────────────────────────────────────────────
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _as_datetime(value):
+    """``merged_at`` is a datetime on postgres and a string on sqlite."""
+    if isinstance(value, datetime.datetime):
+        moment = value
+    else:
+        moment = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment
+
+
+def age_days(merged_at, *, now=None):
+    """Whole days the merge fact has been sitting unverified (truncating)."""
+    return max(0, ((now or _now()) - _as_datetime(merged_at)).days)
+
+
+def follow_up_title(repo, defect_id, merge_commit, deployed_sha, age):
+    """Names the app, the expected sha, and the row (which is also the dedupe key)."""
+    expected = (merge_commit or "?")[:8]
+    running = (deployed_sha or "?")[:8]
+    return (f"deploy overdue: {repo} serves {running}, fix {expected} "
+            f"merged {age}d ago (defect {defect_id})")
+
+
+def follow_up_body(repo, defect_id, merge_commit, deployed_sha, age,
+                   window_days):
+    """The filing body: what merged, what runs, and what to check."""
+    return "\n".join([
+        f"The fix for defect {defect_id} merged {age} days ago, and the commit "
+        f"serving {repo} does not contain it.",
+        "",
+        f"- expected (merged) commit: {merge_commit}",
+        f"- running commit: {deployed_sha}",
+        f"- window before this fires: {window_days} days",
+        f"- register row: tms_review.defects_v where defect_id = '{defect_id}'",
+        "",
+        "A green PR is not a deploy. Check that the Build-and-Push job "
+        "succeeded and that a new pod actually rolled (ArgoCD Image Updater can "
+        "stall after the manifest moves), then run:",
+        "",
+        f"    tms defect verify {defect_id}",
+        "",
+        "Close this issue once the running commit contains the fix and the row "
+        "reads verified. Filed automatically by tms defect overdue.",
+    ])
+
+
+def _gh_slug(repo):
+    return _merge._gh_slug(repo)
+
+
+def find_follow_up(repo, defect_id, *, runner=None):
+    """The open/closed follow-up for this row, or ``None``.
+
+    Matched on the defect id in the title, by listing the repo's issues: a
+    follow-up that cannot be found is a duplicate waiting to happen, so this
+    does not depend on a full-text index we do not control.
+
+    The list endpoint returns a JSON **array**, which is why this parses the
+    runner's stdout directly instead of going through
+    ``defect_merge._gh_json`` (that helper is for the object endpoints).
+    """
+    returncode, stdout, _stderr = (runner or _merge._run_gh)([
+        "issue", "list", "--repo", _gh_slug(repo), "--state", "all",
+        "--limit", str(_FOLLOW_UP_SCAN_LIMIT), "--json", "number,title,url"])
+    if returncode != 0:
+        return None
+    try:
+        issues = json.loads(stdout)
+    except (TypeError, ValueError):
+        return None
+    for issue in issues if isinstance(issues, list) else ():
+        if isinstance(issue, dict) and defect_id in str(issue.get("title")):
+            return issue
+    return None
+
+
+def file_follow_up(repo, title, body, *, runner=None):
+    """``(number, url)`` for the filed issue, or ``(None, None)`` on failure.
+
+    A gh failure here is a reason the sweep reports (``action=failed``, exit 1),
+    never a success: silence from the filer must not look like "nothing was
+    overdue".
+    """
+    returncode, stdout, _stderr = (runner or _merge._run_gh)(
+        ["issue", "create", "--repo", _gh_slug(repo), "--title", title,
+         "--body", body])
+    url = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ""
+    if returncode != 0 or not url:
+        return None, None
+    tail = url.rsplit("/", 1)[-1]
+    return (int(tail), url) if tail.isdigit() else (None, url)
+
+
+# ── the sweep ────────────────────────────────────────────────────
+
+
+def _record_for_row(row, *, window_days, kubectl, gh, dry_run, now):
+    defect_id, repo, fix_pr, merged_at, verified_at, detector = row
+    age = age_days(merged_at, now=now)
+
+    if age < window_days:
+        # The clock answered; no cluster or gh read is needed to know that a
+        # deploy two hours old is not late.
+        return OverdueRecord(WITHIN_WINDOW, defect_id, repo, fix_pr,
+                             age_days=age, dry_run=dry_run)
+    if fix_pr is None:
+        return OverdueRecord(MERGE_UNRESOLVED, defect_id, repo, None,
+                             age_days=age, reason=NO_FIX_PR, dry_run=dry_run)
+
+    state = _verify.resolve_deploy_state(repo, fix_pr, kubectl=kubectl, gh=gh)
+    if state.state == _verify.CONTAINS:
+        return OverdueRecord(DEPLOY_OBSERVED, defect_id, repo, fix_pr,
+                             merge_commit=state.merge_commit,
+                             deployed_sha=state.deployed_sha, age_days=age,
+                             reason="unstamped", dry_run=dry_run)
+    if state.state != _verify.DOES_NOT_CONTAIN:
+        # deploy-unobservable / merge-unresolved / containment-unproven: the
+        # read proved nothing, so there is nothing to escalate.
+        return OverdueRecord(state.state, defect_id, repo, fix_pr,
+                             merge_commit=state.merge_commit,
+                             deployed_sha=state.deployed_sha, age_days=age,
+                             reason=state.reason, dry_run=dry_run)
+
+    title = follow_up_title(repo, defect_id, state.merge_commit,
+                            state.deployed_sha, age)
+    existing = find_follow_up(repo, defect_id, runner=gh)
+    if existing:
+        return OverdueRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
+                             merge_commit=state.merge_commit,
+                             deployed_sha=state.deployed_sha, age_days=age,
+                             action=ALREADY_FILED,
+                             issue_number=existing.get("number"),
+                             issue_url=existing.get("url"), dry_run=dry_run)
+    if dry_run:
+        return OverdueRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
+                             merge_commit=state.merge_commit,
+                             deployed_sha=state.deployed_sha, age_days=age,
+                             action=WOULD_FILE, dry_run=True)
+
+    body = follow_up_body(repo, defect_id, state.merge_commit,
+                          state.deployed_sha, age, window_days)
+    number, url = file_follow_up(repo, title, body, runner=gh)
+    return OverdueRecord(
+        NOT_DEPLOYED, defect_id, repo, fix_pr,
+        merge_commit=state.merge_commit, deployed_sha=state.deployed_sha,
+        age_days=age, action=FILED if number else FAILED,
+        issue_number=number, issue_url=url)
+
+
+def sweep(*, window_days=DEFAULT_WINDOW_DAYS, kubectl=None, gh=None,
+          dry_run=False, now=None):
+    """Sweep every merged-but-unverified row. Returns an :class:`OverdueRun`."""
+    if not isinstance(window_days, int) or window_days < 0:
+        raise ValueError(f"window_days must be a non-negative int, "
+                         f"got {window_days!r}")
+    now = now or _now()
+    kubectl = kubectl or _deploy._run_kubectl
+    gh = gh or _merge._run_gh
+
+    with _review_eval._get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(_SELECT_PENDING_SQL)
+            rows = cur.fetchall()
+
+    records = tuple(
+        _record_for_row(row, window_days=window_days, kubectl=kubectl, gh=gh,
+                        dry_run=dry_run, now=now)
+        for row in rows)
+    return OverdueRun(records, window_days=window_days, dry_run=dry_run)
+
+
+# ── CLI ──────────────────────────────────────────────────────────
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        prog="tms defect overdue",
+        description="File a follow-up for a merged fix that is still not the "
+                    "commit serving traffic after a bounded wait. Writes no "
+                    "database column; the follow-up is the record.",
+        epilog="Exit 0 = every visited row got a decided arm; 1 = an undecided "
+               "arm or a failed filing; 2 = usage, validation or database "
+               f"error. Default window: {DEFAULT_WINDOW_DAYS} days.",
+    )
+    parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS,
+                        help=f"days a fix may sit merged-but-unverified before "
+                             f"a follow-up fires (default: "
+                             f"{DEFAULT_WINDOW_DAYS})")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="resolve and print the arms; file nothing")
+    parser.add_argument("--json", action="store_true",
+                        help="machine-readable output")
+    return parser
+
+
+def main(argv=None):
+    """Entry point for ``tms defect overdue``. Returns an exit status."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "overdue":
+        argv = argv[1:]
+    args = _build_parser().parse_args(argv)
+
+    try:
+        run = sweep(window_days=args.window_days, dry_run=args.dry_run)
+    except Exception as exc:  # noqa: BLE001 — the CLI's edge, by design
+        if os.environ.get("TMS_DEBUG"):
+            raise
+        print(f"tms defect overdue: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(run.as_dict(), indent=2))
+    else:
+        for record in run.records:
+            print(record)
+        counts, actions = run.counts(), run.action_counts()
+        print("counts " + " ".join(f"{arm}={counts[arm]}" for arm in ARMS))
+        print("actions " + " ".join(
+            f"{action}={actions[action]}" for action in ACTIONS))
+    return 1 if run.undecided else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
