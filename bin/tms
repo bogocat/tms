@@ -16,6 +16,8 @@
 #   tms events stats [opts]  compute and print aggregate metrics report
 #   tms defect --repo <r> --class <c> --fingerprint <f> --description <d>
 #                            file a defect into the register (tms#157)
+#   tms defect record-merge [<defect-id>|--pending] [--dry-run] [--json]
+#                            record merged_at from a fix PR's merge event (tms#168)
 #   tms events scan-reviews   list open PRs lacking reviewer verdict (#57) + capture verdicts (#71)
 #   tms events capture-verdicts  capture REVIEW-VERDICT markers into reviewer_runs (#71)
 #   tms wraps scan-wraps     scan terminal transitions, dispatch objective wraps (#82)
@@ -1508,13 +1510,24 @@ case "${1:-}" in
         import_session "$@"
         ;;
     defect)
-        # tms defect — defect-register intake (tms#157). Same semantics as a
-        # producer's record_defect(): one row per (repo, fingerprint) forever,
-        # a recurrence bumps recurrence_count, and the outcome is printed so
-        # "took ownership" never reads as "recorded fresh".
+        # tms defect — defect-register intake (tms#157) and the merge-fact
+        # writer (tms#168). Intake: same semantics as a producer's
+        # record_defect(): one row per (repo, fingerprint) forever, a
+        # recurrence bumps recurrence_count, and the outcome is printed so
+        # "took ownership" never reads as "recorded fresh". record-merge:
+        # writes merged_at only, from the fix PR's observed merge event.
         shift
-        PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
-            python3 -m tms.defects "$@"
+        case "${1:-}" in
+            record-merge)
+                shift
+                PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
+                    python3 -m tms.defect_merge "$@"
+                ;;
+            *)
+                PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
+                    python3 -m tms.defects "$@"
+                ;;
+        esac
         ;;
     events)
         # tms events — fleet dispatch metrics (issue #53) + independent
@@ -1728,7 +1741,7 @@ EOF
         if is_known_repo "$1"; then
             issue_browser "$1"
         else
-            echo "Usage: tms [ls|kill <name>|rename <name>|stale|clean|compact|issues [repo|--all|--force]|issues --clear-cache|new|import|defect --repo <r> --class <c> --fingerprint <f> --description <d>|<repo>]"
+            echo "Usage: tms [ls|kill <name>|rename <name>|stale|clean|compact|issues [repo|--all|--force]|issues --clear-cache|new|import|defect --repo <r> --class <c> --fingerprint <f> --description <d>|defect record-merge [<id>|--pending] [--dry-run] [--json]|<repo>]"
             echo "       tms --all | --raw | --view <mode> | --force"
             exit 1
         fi
