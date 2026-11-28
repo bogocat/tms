@@ -1516,12 +1516,19 @@ case "${1:-}" in
         # recurrence bumps recurrence_count, and the outcome is printed so
         # "took ownership" never reads as "recorded fresh". record-merge:
         # writes merged_at only, from the fix PR's observed merge event.
+        # deployed-sha: read-only evidence of the commit the running pod
+        # serves (tms#158).
         shift
         case "${1:-}" in
             record-merge)
                 shift
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
                     python3 -m tms.defect_merge "$@"
+                ;;
+            deployed-sha)
+                shift
+                PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
+                    python3 -m tms.defect_deploy "$@"
                 ;;
             *)
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \

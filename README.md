@@ -73,7 +73,39 @@ tms import           wrap a legacy c/o/p scratch session as aoe
 tms events           fleet dispatch metrics (issue #53)
 tms defect           file a defect into the register (tms#157)
 tms defect record-merge  record merged_at from a fix PR's merge event (tms#168)
+tms defect deployed-sha  which commit the running pod serves, read-only (tms#158)
 ```
+
+### tms defect deployed-sha — the deploy fact (tms#158)
+
+```
+tms defect deployed-sha <repo> [--json]
+```
+
+`merged_at` proves a fix merged; it does not prove the fix is *running* — the
+`[CI gates decoupled]` and `[deploy-drift]` failure classes are exactly that gap.
+This read resolves the commit actually serving traffic, from the **running
+pod's** image (`kubectl get pods -n <ns> -o json`), never from
+`deployment.yaml`/`kustomization.yaml`: `newTag` overrides the manifest tag for
+every kustomized app, and a manifest is intent rather than fact.
+
+The fleet does not serve sha tags, so the pod's image tag is resolved to the
+commit it was built from via `gh api repos/<slug>/commits/<tag>` — live CI tags
+the commit it checks out and builds that same checkout. A moving tag (`latest`)
+is refused rather than resolved.
+
+| arm | fact |
+|---|---|
+| `resolved` | one image across the workload's live pods, tag → exactly one commit sha |
+| `unmapped` | no K8s deployment registered for the repo (arr-stack, cron, live checkouts) |
+| `unreadable` | kubectl failed, no `Running` pod, or the app container is absent |
+| `unresolvable` | the image names no commit: no tag, a moving tag, an unpublished tag |
+| `split` | workloads (or replicas) served different commits — a partial rollout |
+
+None of the absent arms means "not deployed": absence of evidence may not select
+a negative claim (ADR-003). Exit `0` = `resolved`, `1` = any other arm, `2` =
+usage error. No database is touched — `deployed_sha`/`verified_at` are the
+verifier's write, not this read's.
 
 ### tms defect record-merge — the merge fact (tms#168)
 
