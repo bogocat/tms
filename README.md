@@ -74,6 +74,7 @@ tms events           fleet dispatch metrics (issue #53)
 tms defect           file a defect into the register (tms#157)
 tms defect record-merge  record merged_at from a fix PR's merge event (tms#168)
 tms defect deployed-sha  which commit the running pod serves, read-only (tms#158)
+tms defect verify       set deployed_sha + verified_at when the fix is running (tms#158)
 ```
 
 ### tms defect deployed-sha — the deploy fact (tms#158)
@@ -128,6 +129,39 @@ usage error. No database is touched — `deployed_sha`/`verified_at` are the
 verifier's write, not this read's. `unmapped` also lists the registered repos on
 stderr (never in `--json`) so a typo'd repo name does not read as "this app is
 not on K8s".
+
+### tms defect verify — the fix observed running (tms#158)
+
+```
+tms defect verify <defect-id> [--dry-run] [--json]
+tms defect verify --pending [--dry-run] [--json]
+```
+
+`merged_at` proves a fix merged; `verified_at` now means **observed running**,
+and this is the only writer of `verified_at`/`deployed_sha`. It reads the merge
+commit from the fix PR's merge event (`#168`'s boundary, re-read — the row does
+not store the commit), then asks whether the commit actually serving traffic
+**contains** it: `ahead`/`identical` verifies, `behind`/`diverged` does not.
+Containment, not equality — a later unrelated deploy still runs the fix.
+
+| arm | fact | write |
+|---|---|---|
+| `verified` | the running commit contains the merge commit | sets `deployed_sha` + `verified_at` |
+| `already-verified` | the row already holds a verification | none (no reads) |
+| `not-deployed` | the running commit provably predates the merge | none — stays `fixed` |
+| `no-merge` | `merged_at IS NULL` | none — the merge writer owns the row |
+| `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none (no reads) |
+| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down) | none |
+| `merge-unresolved` | the PR's merge event cannot be re-read | none |
+| `containment-unproven` | the compare API decided neither way | none |
+
+`deployed_sha` and `verified_at` are written together, and migration 011 makes
+that a schema constraint (`verified_at IS NOT NULL ⇒ deployed_sha IS NOT NULL`):
+a verification without the sha that proves it is an unsupported assertion. Exit
+`0` = every visited row got a decided arm, `1` = an undecided one
+(`merge-unresolved`/`containment-unproven` — an outage must not be
+success-shaped), `2` = usage/validation/DB error. Status stays derived: a
+verified row reads `verified` in `defects_v` because `verified_at` moved.
 
 ### tms defect record-merge — the merge fact (tms#168)
 

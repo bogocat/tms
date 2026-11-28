@@ -15,8 +15,9 @@ recurred?" is a query instead of a memory.
 - Intake (this document): `lib/tms/defects.py`.
 - A verification must carry the sha that proves it:
   `schema/migrations/011-verification-requires-deployed-sha.sql`.
-- Verification against a deployed fix (#158) is the next PR in this stack; the
-  nightly detector sweep (#159) is **not** part of intake.
+- Verification against a deployed fix: `lib/tms/defect_deploy.py` (evidence)
+  and `lib/tms/defect_verify.py` (the write). The nightly detector sweep (#159)
+  is **not** part of intake.
 
 ## `record_defect()`
 
@@ -242,26 +243,64 @@ $ tms defect deployed-sha palimpsest
 unresolvable repo=palimpsest image=…/palimpsest-api:v1.0.13 reason=tag-unresolved
 ```
 
-## Verification requires a sha (tms#158)
+## Verification — `verified_at` means observed running (tms#158)
 
-`verified_at` is going to mean **observed running**, and a running observation
-without the commit that was running is an unsupported assertion. Migration 011
-makes the pair indivisible:
+A merge is not a deploy. `verified_at` is only set when the commit **actually
+serving traffic** carries the merged fix, and the row records which commit that
+was (`deployed_sha`). Migration 011 makes the pair indivisible:
+`verified_at IS NOT NULL ⇒ deployed_sha IS NOT NULL`.
 
+Two modules, one fact each:
+
+- `lib/tms/defect_deploy.py` — the evidence. Reads the **running pod's** image
+  (`kubectl get pods -n <ns> -o json`), never `deployment.yaml` or
+  `kustomization.yaml`: `images[].newTag` overrides the deployment tag for every
+  kustomized app, and a manifest is intent while a pod is fact. The fleet does
+  not serve sha tags, so the pod's tag is resolved to the commit it was built
+  from (`gh api repos/<slug>/commits/<tag>` — CI tags the commit it checks out
+  and builds the same checkout). `:latest` is refused, not resolved.
+- `lib/tms/defect_verify.py` — the write. Re-reads the merge commit from the
+  fix PR's merge event (#168's boundary, because the row stores `merged_at` but
+  not the commit), then asks the compare API whether the running commit
+  contains it.
+
+```sql
+UPDATE tms_review.escaped_defects
+   SET deployed_sha = %s, verified_at = %s
+ WHERE defect_id = %s
+   AND verified_at IS NULL   -- never rewrite a stamp
+   AND merged_at IS NOT NULL -- 008: a verification needs a merge
+   AND detector IS NOT NULL  -- 008: and a re-runnable check
+RETURNING defect_id
 ```
-CHECK (verified_at IS NULL OR deployed_sha IS NOT NULL)
+
+Containment, not equality (`ahead`/`identical`): after the fix merges, later
+commits may deploy, and the fix is still running — demanding equality would
+un-verify a fix on every subsequent deploy.
+
+| arm | fact | write |
+|---|---|---|
+| `verified` | running commit contains the merge commit | `deployed_sha` + `verified_at` |
+| `already-verified` | the row already holds a verification | none — no reads |
+| `not-deployed` | running commit provably predates the merge (`behind`/`diverged`) | none — stays `fixed` |
+| `no-merge` | `merged_at IS NULL` | none — #168's writer owns the row |
+| `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none — no reads |
+| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down) | none |
+| `merge-unresolved` | the merge event cannot be re-read (gh failure, closed-unmerged) | none |
+| `containment-unproven` | the compare API decided neither way | none |
+
+```bash
+tms defect deployed-sha <repo> [--json]                 # evidence, read-only
+psql service=bogocat_ro -c "SELECT repo, status, deployed_sha FROM tms_review.defects_v"
+tms defect verify <defect-id> [--dry-run] [--json]
+tms defect verify --pending [--dry-run] [--json]
 ```
 
-That is the whole of this document's verification content for now: the verifier
-that resolves the running commit (`lib/tms/defect_deploy.py`) and stamps the two
-columns together (`lib/tms/defect_verify.py`) lands with its own PR on top of
-this constraint. 008's prose ("`deployed_sha` … optional evidence") is
-superseded by 011's column comments; 008 itself is left as the record of what
-#156 shipped.
-
-Applied by: `psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql`.
-Re-runnable: the constraint is added inside a `pg_constraint` guard and the
-comments replace themselves.
+Only `not-deployed` is a positive statement that the deploy has not happened;
+the bounded wait and the follow-up issue built on it are #158's third part.
+`deploy-unobservable` is the ADR-003 case — an unreadable cluster may not be
+reported as a failed deploy. Status is never written: `verified` appears in
+`defects_v` because `verified_at` moved, and `regressed_at` still wins.
 
 ## Adding a producer
 

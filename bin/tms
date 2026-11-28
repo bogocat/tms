@@ -1519,7 +1519,8 @@ case "${1:-}" in
         # "took ownership" never reads as "recorded fresh". record-merge:
         # writes merged_at only, from the fix PR's observed merge event.
         # deployed-sha: read-only evidence of the commit the running pod
-        # serves (tms#158).
+        # serves (tms#158). verify: writes deployed_sha + verified_at when the
+        # running commit carries the merged fix (tms#158).
         shift
         case "${1:-}" in
             record-merge)
@@ -1531,6 +1532,11 @@ case "${1:-}" in
                 shift
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
                     python3 -m tms.defect_deploy "$@"
+                ;;
+            verify)
+                shift
+                PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
+                    python3 -m tms.defect_verify "$@"
                 ;;
             *)
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
