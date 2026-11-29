@@ -46,7 +46,8 @@ arm                fact
                    list, which get the manual verb and nothing automatic)
 ``unreadable``     kubectl failed, no ``Running`` pod, or the container is absent
 ``unresolvable``   the image names no commit: no tag, a moving tag, or a tag
-                   this repo does not publish
+                   this repo does not publish (``gh-failure`` instead when gh
+                   could not answer — an outage is not an unpublished tag)
 ``split``          workloads (or replicas) resolved to *different* commits
 =================  ===========================================================
 
@@ -92,15 +93,28 @@ CONTAINER_ABSENT = "container-absent"
 TAG_ABSENT = "tag-absent"
 MOVING_TAG = "moving-tag"
 TAG_UNRESOLVED = "tag-unresolved"
+GH_FAILURE = "gh-failure"
 WORKLOADS_DISAGREE = "workloads-disagree"
 NO_DEPLOYMENT = "no-deployment-registered"
+
+#: Reasons that mean "the tooling could not answer", as distinct from a fact
+#: about the app. A gh outage and an unpublished tag both leave the arm
+#: ``unresolvable``, but only the first is an outage a cron must not mistake for
+#: a healthy sweep — so the reason, not the arm, is what an exit status reads.
+TRANSIENT_REASONS = frozenset({KUBECTL_FAILURE, GH_FAILURE})
 
 _ARM_FOR_REASON = {
     WORKLOADS_DISAGREE: SPLIT,
     TAG_ABSENT: UNRESOLVABLE,
     MOVING_TAG: UNRESOLVABLE,
     TAG_UNRESOLVED: UNRESOLVABLE,
+    GH_FAILURE: UNRESOLVABLE,
 }
+
+#: HTTP statuses that are a gh *answer* about this tag rather than a gh failure:
+#: GitHub returns 404/422 for a ref that is not in the repo's history. Anything
+#: else (429, 5xx, a token the API rejects) is the outage case.
+_TAG_ABSENT_HTTP = ("(HTTP 404)", "(HTTP 422)")
 
 #: Tags that name no commit by construction. ``latest`` is what garmin-doctor's
 #: api serves today; reading it as "the newest commit" would be an assertion
@@ -287,21 +301,47 @@ def _gh_slug(repo):
     return REPO_TO_GH.get(repo) or f"bogocat/{repo}"
 
 
+def _is_tag_absent_answer(returncode, stderr):
+    """True when gh answered "no such ref" rather than failing to answer.
+
+    ``gh api`` exits non-zero for both, so the exit code alone cannot tell a gh
+    outage from an unpublished tag. 404/422 are GitHub's answer about *this
+    ref*; 127 is ``_run_gh``'s "could not run gh at all"; everything else
+    (429, 5xx, rejected token) is the outage.
+    """
+    if returncode == 0:
+        return False
+    return any(marker in (stderr or "") for marker in _TAG_ABSENT_HTTP)
+
+
 def resolve_commit(repo, tag, *, runner=None):
     """``(sha, reason)`` — the commit the image tag was built from.
 
     Exactly one of the two is set. A tag this repo does not publish is a
     reason, not an exception: an absent mapping is a fact to report, and the
     caller must never substitute "the branch head" for it.
+
+    ``tag-unresolved`` means the repo does not publish this tag; ``gh-failure``
+    means gh could not answer. Collapsing the second into the first is an
+    assertion from a check that could not have falsified it (a 429 or an
+    expired token would be recorded as "their CI does not tag its releases").
     """
     if not tag:
         return None, TAG_ABSENT
     if tag.lower() in MOVING_TAGS:
         return None, MOVING_TAG
-    payload = _merge._gh_json(
-        runner or _merge._run_gh,
+    returncode, stdout, stderr = (runner or _merge._run_gh)(
         ["api", f"repos/{_gh_slug(repo)}/commits/{tag}"])
-    sha = (payload or {}).get("sha")
+    if returncode != 0:
+        # A gh *answer* about this ref keeps the decided reason; anything else
+        # is the outage case and must not be laundered into a fact.
+        return None, (TAG_UNRESOLVED if _is_tag_absent_answer(returncode, stderr)
+                      else GH_FAILURE)
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, ValueError):
+        return None, GH_FAILURE
+    sha = payload.get("sha") if isinstance(payload, dict) else None
     if not isinstance(sha, str) or not _FULL_SHA_RE.match(sha):
         return None, TAG_UNRESOLVED
     return sha, None

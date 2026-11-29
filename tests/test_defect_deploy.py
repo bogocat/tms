@@ -239,6 +239,50 @@ def test_an_unpublished_tag_is_unresolvable():
     assert ev.images == ("10.89.97.201:30500/palimpsest-api:v1.0.13",)
 
 
+def test_a_gh_outage_is_an_outage_not_an_unpublished_tag():
+    """A rate limit or a rejected token is not "their CI does not tag releases".
+
+    Both leave the arm ``unresolvable`` (nothing is claimed about the deploy),
+    but the reason is what the register records and what an exit status reads.
+    """
+    kube, _ = kubectl({"home-portal": [
+        pod("home-portal-79fb84fd8b-84qqt", "home-portal", IMAGE_316)]})
+
+    def gh_outage(argv):
+        assert argv[0] == "api"
+        return 1, "", "gh: API rate limit exceeded (HTTP 403)"
+
+    ev = dd.deploy_evidence("home-portal", kubectl=kube, gh=gh_outage)
+
+    assert (ev.arm, ev.reason) == (dd.UNRESOLVABLE, dd.GH_FAILURE)
+    assert ev.reason != dd.TAG_UNRESOLVED
+    assert dd.GH_FAILURE in dd.TRANSIENT_REASONS
+
+
+def test_a_gh_that_cannot_run_at_all_is_an_outage():
+    """``_run_gh`` returns 127 for OSError/TimeoutExpired — not a tag fact."""
+    kube, _ = kubectl({"home-portal": [
+        pod("home-portal-79fb84fd8b-84qqt", "home-portal", IMAGE_316)]})
+
+    ev = dd.deploy_evidence(
+        "home-portal", kubectl=kube,
+        gh=lambda argv: (127, "", "[Errno 2] No such file: 'gh'"))
+
+    assert (ev.arm, ev.reason) == (dd.UNRESOLVABLE, dd.GH_FAILURE)
+
+
+def test_a_two_hundred_answer_with_no_sha_is_still_an_unpublished_tag():
+    """gh answered about this ref; the answer names no commit. That is decided."""
+    kube, _ = kubectl({"home-portal": [
+        pod("home-portal-79fb84fd8b-84qqt", "home-portal", IMAGE_316)]})
+
+    ev = dd.deploy_evidence(
+        "home-portal", kubectl=kube,
+        gh=lambda argv: (0, json.dumps({"message": "Not Found"}), ""))
+
+    assert (ev.arm, ev.reason) == (dd.UNRESOLVABLE, dd.TAG_UNRESOLVED)
+
+
 def test_an_untagged_digest_image_names_no_commit():
     kube, _ = kubectl({"home-portal": [
         pod("home-portal-79fb84fd8b-84qqt", "home-portal",

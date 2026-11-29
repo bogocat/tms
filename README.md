@@ -99,8 +99,14 @@ is refused rather than resolved.
 | `resolved` | one image across the workload's live pods, tag → exactly one commit sha |
 | `unmapped` | no K8s deployment registered for the repo (arr-stack, cron, live checkouts) |
 | `unreadable` | kubectl failed, no `Running` pod, or the app container is absent |
-| `unresolvable` | the image names no commit: no tag, a moving tag, an unpublished tag |
+| `unresolvable` | the image names no commit: no tag, a moving tag, or a tag the repo does not publish |
 | `split` | workloads (or replicas) served different commits — a partial rollout |
+
+An `unresolvable` row also carries a `reason` that says *which*: `tag-unresolved`
+is a decided answer (the repo does not publish the tag), while `gh-failure`
+(rate limit, rejected token, `gh` absent) means the lookup could not answer at
+all. Both leave the arm `unresolvable`, but only the second is an outage, and a
+exit status that treated them alike would report a gh outage as a healthy arm.
 
 None of the absent arms means "not deployed": absence of evidence may not select
 a negative claim (ADR-003). Exit `0` = `resolved`, `1` = any other arm, `2` =

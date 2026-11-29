@@ -18,6 +18,8 @@
 #                            file a defect into the register (tms#157)
 #   tms defect record-merge [<defect-id>|--pending] [--dry-run] [--json]
 #                            record merged_at from a fix PR's merge event (tms#168)
+#   tms defect deployed-sha <repo> [--json]
+#                            the commit the running pod is serving (tms#158)
 #   tms events scan-reviews   list open PRs lacking reviewer verdict (#57) + capture verdicts (#71)
 #   tms events capture-verdicts  capture REVIEW-VERDICT markers into reviewer_runs (#71)
 #   tms wraps scan-wraps     scan terminal transitions, dispatch objective wraps (#82)
@@ -1748,7 +1750,7 @@ EOF
         if is_known_repo "$1"; then
             issue_browser "$1"
         else
-            echo "Usage: tms [ls|kill <name>|rename <name>|stale|clean|compact|issues [repo|--all|--force]|issues --clear-cache|new|import|defect --repo <r> --class <c> --fingerprint <f> --description <d>|defect record-merge [<id>|--pending] [--dry-run] [--json]|<repo>]"
+            echo "Usage: tms [ls|kill <name>|rename <name>|stale|clean|compact|issues [repo|--all|--force]|issues --clear-cache|new|import|defect --repo <r> --class <c> --fingerprint <f> --description <d>|defect record-merge [<id>|--pending] [--dry-run] [--json]|defect deployed-sha <repo> [--json]|<repo>]"
             echo "       tms --all | --raw | --view <mode> | --force"
             exit 1
         fi
