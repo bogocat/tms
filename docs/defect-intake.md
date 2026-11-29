@@ -327,18 +327,19 @@ by #158.
 
 `lib/tms/defect_overdue.py` sweeps every merged-but-unverified row with a
 detector and, past a documented window (**7 days**, `--window-days`), files a
-follow-up in the **app's own repo** when the running commit provably does not
-contain the merge. The window is a week because the legitimate path is ~3
-minutes (push → Image Updater → rollout) and a stalled updater or a failed
-`Build-and-Push` should still be caught inside a sprint.
+follow-up in the **app's own repo** when the running commit provably predates
+the merge (compare `behind`; `diverged` is unproven, not an absence). The window
+is a week because the legitimate path is ~3 minutes (push → Image Updater →
+rollout) and a stalled updater or a failed `Build-and-Push` should still be
+caught inside a sprint.
 
 | arm | fact | action |
 |---|---|---|
 | `within-window` | merged less than N days ago | none — no cluster read at all |
-| `not-deployed` | past the window, running commit provably predates the merge | files (or `already-filed` / `would-file`) |
-| `deploy-unobservable` | past the window, the cluster proved nothing | none — an unreadable deployment is not a failed one |
-| `deploy-observed` | what runs *does* contain the merge, but the row is unstamped | none — the verifier's job, reported so a stalled verifier cannot hide here |
-| `merge-unresolved` / `containment-unproven` | undecided | none — exit 1 |
+| `not-deployed` | past the window, running commit provably predates the merge | files (or `already-filed` / `would-file` / `dedupe-unchecked`) |
+| `deploy-unobservable` | past the window, the cluster proved nothing | none — an unreadable deployment is not a failed one, though a `kubectl-failure`/`gh-failure` reason exits 1 |
+| `deploy-observed` | what runs *does* contain the merge, but the row is unstamped | none — the verifier's write converges it, not this sweep; reported so a stalled verifier cannot hide here |
+| `merge-unresolved` / `containment-unproven` | undecided (includes `diverged`) | none — exit 1 |
 
 The follow-up names the app, the expected (merged) commit and the running one,
 and carries the defect id in its title. That id **is** the dedupe key: the sweep
@@ -346,13 +347,27 @@ writes no database column at all (AC4: only `deployed_sha`/`verified_at` may
 move, and those belong to the verifier), so a second run finds its own issue by
 listing the app repo's issues and files nothing.
 
+The dedupe read has **three** outcomes — found, proven absent, and **could not
+check** (a gh failure, an unparseable list, or a scan that came back as its full
+1000-issue page). "Could not check" is `action=dedupe-unchecked`, exit `1`, and
+**nothing is filed**: a sweep that read an outage as "no existing issue" would
+duplicate every overdue row while reporting success. A created issue whose gh
+output has no numeric tail is still `filed` (URL recorded, no number) — calling
+it a failure would duplicate it on the next run.
+
+`--state all` is deliberate, and it is the final-close contract: closing a
+follow-up ends escalation for that row; reopening it (or filing by hand)
+resumes it. The sweep never reopens, comments or re-notifies — that would be a
+notification subsystem, which #158 rules out.
+
 ```bash
 tms defect overdue [--window-days N] [--dry-run] [--json]
 ```
 
-Exit `0` = every visited row decided, `1` = an undecided arm or a failed filing
-(silence from the filer must not read as "nothing was overdue"), `2` =
-usage/validation/DB error.
+Exit `0` = every visited row decided, `1` = an undecided arm, a failed filing, an
+unchecked dedupe, or a transient read failure (`kubectl-failure`/`gh-failure` —
+silence from the filer or the cluster must not read as "nothing was overdue"),
+`2` = usage/validation/DB error.
 
 ## Adding a producer
 

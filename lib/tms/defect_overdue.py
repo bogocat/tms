@@ -4,8 +4,10 @@ A verification (#158 part 2) is a positive fact: the running commit contains the
 merge. Its absence is *not* a fact — ArgoCD Image Updater legitimately takes a
 few minutes, and a stalled updater looks exactly like a slow one from inside a
 single read. So this module waits a documented window, then acts on the one arm
-that is a positive statement of absence: the running commit provably does **not**
-contain the merge commit (``compare`` says ``behind``/``diverged``).
+that is a positive statement of absence: the running commit provably
+**predates** the merge commit (``compare`` says ``behind``). ``diverged`` is
+*not* that arm — it proves non-ancestry only, so it stays
+``containment-unproven`` and escalates nothing.
 
 Why the window is a week
 ------------------------
@@ -23,14 +25,18 @@ arm                     fact / action
 ======================  =====================================================
 ``within-window``       merged less than N days ago — nothing to decide yet
                         (no cluster read: the clock already answered)
-``not-deployed``        past the window and the running commit provably does
-                        not contain the merge → file a follow-up
+``not-deployed``        past the window and the running commit provably
+                        predates the merge (``reason=behind``) → file a follow-up
 ``deploy-unobservable`` past the window but the cluster proved nothing
-                        (unmapped app, moving tag, kubectl down) → no
-                        follow-up: an unreadable deployment is not a failed one
+                        (unmapped app, moving tag) → no follow-up: an unreadable
+                        deployment is not a failed one. ``reason``
+                        ``kubectl-failure``/``gh-failure`` is an **outage** and
+                        exits 1; the permanent reasons stay non-failures
 ``deploy-observed``     what runs does contain the merge, but the row carries no
-                        stamp — the verifier's job, not the sweep's (no action;
-                        reported so a stalled verifier cannot hide here)
+                        stamp. The sweep does nothing about it — the stamp is
+                        the verifier's write, not this module's — and reports it
+                        so a stalled *verifier* cannot hide here. It converges
+                        only when ``tms defect verify`` runs
 ``merge-unresolved``    the merge event cannot be re-read → undecided
 ``containment-unproven`` the compare API decided neither way → undecided
 ======================  =====================================================
@@ -50,14 +56,33 @@ issues and matching the id. A follow-up that cannot be found is a duplicate
 waiting to happen, so the search is a plain ``issue list`` rather than a
 full-text query whose index we do not control.
 
+The dedupe read has **three** outcomes, not two: found, proven absent, and
+*could not check* (gh failed, the list was unparseable, or the scan came back
+full and so cannot prove absence). "Could not check" is
+``action=dedupe-unchecked`` — exit 1 and **nothing is filed**, because a daily
+sweep that treats an outage as "no existing issue" duplicates every overdue row
+while reporting success.
+
+The scan asks for the repo's most recent 1000 issues (home-portal carried 210 and
+distillery 593 when this was written). A scan that returns the full limit is
+*could not check* for the same reason: a truncated list can prove "found", never
+"absent".
+
+``--state all`` is deliberate, and it is the final-close contract: once an
+operator closes a follow-up, escalation for that row ends. Reopening the issue
+(or filing one by hand) resumes it. The sweep does not reopen, comment on or
+re-notify — that is a notification subsystem, which #158 rules out.
+
 The issue names the app and both shas: what merged (the expected commit), what is
 running, how long ago the merge landed, and the register row. Filing is
 ``gh issue create --repo <app> --title/--body`` — argv, not a shell, so the body
 cannot be command-substituted.
 
 CLI: ``tms defect overdue [--window-days N] [--dry-run] [--json]``.
-Exit 0 = every visited row got a decided arm; 1 = an undecided arm or a failed
-filing (an outage must not be success-shaped); 2 = usage, validation or DB error.
+Exit 0 = every visited row got a decided arm; 1 = an undecided arm, a failed
+filing, an unchecked dedupe, or a transient read failure (kubectl-failure /
+gh-failure — an outage must not be success-shaped); 2 = usage, validation or DB
+error.
 """
 
 import argparse
@@ -95,18 +120,41 @@ FILED = "filed"
 ALREADY_FILED = "already-filed"
 WOULD_FILE = "would-file"
 FAILED = "failed"
+#: The dedupe read could not answer (gh outage, unparseable list, truncated
+#: scan). Nothing was filed — filing here would duplicate every overdue row for
+#: as long as the outage lasts, and report it as success.
+DEDUPE_UNCHECKED = "dedupe-unchecked"
 
-ACTIONS = (NONE, FILED, ALREADY_FILED, WOULD_FILE, FAILED)
+ACTIONS = (NONE, FILED, ALREADY_FILED, WOULD_FILE, FAILED, DEDUPE_UNCHECKED)
+
+#: Outcomes of the follow-up dedupe read. Three, not two: "no existing issue"
+#: and "I could not look" are different facts (ADR-003).
+FOUND = "found"
+ABSENT = "absent"
+COULD_NOT_CHECK = "could-not-check"
+
+#: Reasons a dedupe read could not answer. Printed so an operator can tell an
+#: outage from a repo that has outgrown the scan.
+GH_FAILURE = "gh-failure"
+GH_UNPARSEABLE = "gh-unparseable"
+SCAN_TRUNCATED = "scan-truncated"
+
+#: Read failures that mean "the tooling could not answer", as opposed to a fact
+#: about an app (unmapped, moving tag). Those exit 1; these facts do not.
+TRANSIENT_REASONS = _deploy.TRANSIENT_REASONS
 
 #: A week. See the module docstring for why, and pass ``--window-days`` to
 #: override it — the right number depends on the sweep's cadence.
 DEFAULT_WINDOW_DAYS = 7
 
-#: How many issues of the app repo to scan for an existing follow-up. App repos
-#: carry tens of issues, not thousands; a bound keeps a pathological repo from
-#: turning one sweep into a crawl, and the defect id in the title is what the
-#: match keys on.
-_FOLLOW_UP_SCAN_LIMIT = 200
+#: How many issues of the app repo to scan for an existing follow-up.
+#: Measured: home-portal carried 210 and distillery 593 open+closed issues when
+#: this was written, so 200 was already below the real answer — a follow-up that
+#: fell off the list would be filed again every run. 1000 is one request for
+#: every app repo in the fleet; a scan that returns exactly this many is treated
+#: as truncated (see find_follow_up), so the bound fails closed rather than
+#: silently duplicating.
+_FOLLOW_UP_SCAN_LIMIT = 1000
 
 NO_FIX_PR = "merged-with-no-fix-pr"
 
@@ -185,6 +233,12 @@ class OverdueRecord:
             parts.append("(dry run — nothing filed)")
         return " ".join(parts)
 
+    @property
+    def infra_failure(self):
+        """True when the read failed for a transient reason (an outage)."""
+        return (self.arm == DEPLOY_UNOBSERVABLE
+                and self.reason in TRANSIENT_REASONS)
+
 
 @dataclass(frozen=True)
 class OverdueRun:
@@ -208,8 +262,21 @@ class OverdueRun:
 
     @property
     def undecided(self):
+        """Rows this run could not settle: no arm decided them, or no filing."""
         return (sum(1 for r in self.records if r.arm in UNDECIDED)
-                + sum(1 for r in self.records if r.action == FAILED))
+                + sum(1 for r in self.records
+                      if r.action in (FAILED, DEDUPE_UNCHECKED)))
+
+    @property
+    def failures(self):
+        """Rows whose *read* failed for a transient reason (kubectl/gh outage).
+
+        Separate from :attr:`undecided` because the arm is the same
+        ``deploy-unobservable`` for a permanent absence (distillery has no
+        deployment) as for an outage — only the reason separates them, and only
+        an outage may exit non-zero.
+        """
+        return sum(1 for r in self.records if r.infra_failure)
 
     def as_dict(self):
         return {
@@ -280,7 +347,7 @@ def _gh_slug(repo):
 
 
 def find_follow_up(repo, defect_id, *, runner=None):
-    """The open/closed follow-up for this row, or ``None``.
+    """``(state, issue, reason)`` — found / proven absent / could not check.
 
     Matched on the defect id in the title, by listing the repo's issues: a
     follow-up that cannot be found is a duplicate waiting to happen, so this
@@ -289,37 +356,48 @@ def find_follow_up(repo, defect_id, *, runner=None):
     The list endpoint returns a JSON **array**, which is why this parses the
     runner's stdout directly instead of going through
     ``defect_merge._gh_json`` (that helper is for the object endpoints).
+
+    A non-zero exit, an unparseable payload, or a scan that came back full are
+    all **could not check**: none of them proves there is no follow-up, and only
+    a proof of absence may file a new issue.
     """
     returncode, stdout, _stderr = (runner or _merge._run_gh)([
         "issue", "list", "--repo", _gh_slug(repo), "--state", "all",
         "--limit", str(_FOLLOW_UP_SCAN_LIMIT), "--json", "number,title,url"])
     if returncode != 0:
-        return None
+        return COULD_NOT_CHECK, None, GH_FAILURE
     try:
         issues = json.loads(stdout)
     except (TypeError, ValueError):
-        return None
-    for issue in issues if isinstance(issues, list) else ():
+        return COULD_NOT_CHECK, None, GH_UNPARSEABLE
+    if not isinstance(issues, list):
+        return COULD_NOT_CHECK, None, GH_UNPARSEABLE
+    for issue in issues:
         if isinstance(issue, dict) and defect_id in str(issue.get("title")):
-            return issue
-    return None
+            return FOUND, issue, None
+    if len(issues) >= _FOLLOW_UP_SCAN_LIMIT:
+        # A full page can prove "found", never "absent".
+        return COULD_NOT_CHECK, None, SCAN_TRUNCATED
+    return ABSENT, None, None
 
 
 def file_follow_up(repo, title, body, *, runner=None):
-    """``(number, url)`` for the filed issue, or ``(None, None)`` on failure.
+    """``(number, url, filed)`` for the filed issue, or ``(None, None, False)``.
 
-    A gh failure here is a reason the sweep reports (``action=failed``, exit 1),
-    never a success: silence from the filer must not look like "nothing was
-    overdue".
+    ``filed`` is the fact: a gh failure or an empty response means nothing was
+    created (``action=failed``, exit 1 — silence from the filer must not look
+    like "nothing was overdue"). A created issue whose URL has no numeric tail
+    is still a created issue: it is reported with its URL and no number, because
+    calling it a failure would file a duplicate on the next run.
     """
     returncode, stdout, _stderr = (runner or _merge._run_gh)(
         ["issue", "create", "--repo", _gh_slug(repo), "--title", title,
          "--body", body])
     url = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ""
     if returncode != 0 or not url:
-        return None, None
+        return None, None, False
     tail = url.rsplit("/", 1)[-1]
-    return (int(tail), url) if tail.isdigit() else (None, url)
+    return (int(tail) if tail.isdigit() else None), url, True
 
 
 # ── the sweep ────────────────────────────────────────────────────
@@ -354,14 +432,22 @@ def _record_for_row(row, *, window_days, kubectl, gh, dry_run, now):
 
     title = follow_up_title(repo, defect_id, state.merge_commit,
                             state.deployed_sha, age)
-    existing = find_follow_up(repo, defect_id, runner=gh)
-    if existing:
+    found, existing, dedupe_reason = find_follow_up(repo, defect_id, runner=gh)
+    if found == FOUND:
         return OverdueRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
                              merge_commit=state.merge_commit,
                              deployed_sha=state.deployed_sha, age_days=age,
                              action=ALREADY_FILED,
-                             issue_number=existing.get("number"),
-                             issue_url=existing.get("url"), dry_run=dry_run)
+                             issue_number=(existing or {}).get("number"),
+                             issue_url=(existing or {}).get("url"),
+                             dry_run=dry_run)
+    if found == COULD_NOT_CHECK:
+        # Not "no follow-up": nothing may be filed from a read that failed.
+        return OverdueRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
+                             merge_commit=state.merge_commit,
+                             deployed_sha=state.deployed_sha, age_days=age,
+                             action=DEDUPE_UNCHECKED, reason=dedupe_reason,
+                             dry_run=dry_run)
     if dry_run:
         return OverdueRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
                              merge_commit=state.merge_commit,
@@ -370,11 +456,11 @@ def _record_for_row(row, *, window_days, kubectl, gh, dry_run, now):
 
     body = follow_up_body(repo, defect_id, state.merge_commit,
                           state.deployed_sha, age, window_days)
-    number, url = file_follow_up(repo, title, body, runner=gh)
+    number, url, filed = file_follow_up(repo, title, body, runner=gh)
     return OverdueRecord(
         NOT_DEPLOYED, defect_id, repo, fix_pr,
         merge_commit=state.merge_commit, deployed_sha=state.deployed_sha,
-        age_days=age, action=FILED if number else FAILED,
+        age_days=age, action=FILED if filed else FAILED,
         issue_number=number, issue_url=url)
 
 
@@ -410,8 +496,10 @@ def _build_parser():
                     "commit serving traffic after a bounded wait. Writes no "
                     "database column; the follow-up is the record.",
         epilog="Exit 0 = every visited row got a decided arm; 1 = an undecided "
-               "arm or a failed filing; 2 = usage, validation or database "
-               f"error. Default window: {DEFAULT_WINDOW_DAYS} days.",
+               "arm, a failed filing, an unchecked dedupe, or a transient read "
+               "failure (kubectl-failure / gh-failure — an outage must not be "
+               "success-shaped); 2 = usage, validation or database error. "
+               f"Default window: {DEFAULT_WINDOW_DAYS} days.",
     )
     parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS,
                         help=f"days a fix may sit merged-but-unverified before "
@@ -448,7 +536,9 @@ def main(argv=None):
         print("counts " + " ".join(f"{arm}={counts[arm]}" for arm in ARMS))
         print("actions " + " ".join(
             f"{action}={actions[action]}" for action in ACTIONS))
-    return 1 if run.undecided else 0
+        if run.failures:
+            print(f"failures={run.failures}")
+    return 1 if (run.undecided or run.failures) else 0
 
 
 if __name__ == "__main__":

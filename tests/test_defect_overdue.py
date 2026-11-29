@@ -80,7 +80,7 @@ def kubectl(pods_by_ns, calls=None):
 
 
 def gh(*, pr=MERGED_PR, tags=None, statuses=None, issues=(), filed=ISSUE_URL,
-       create_fails=False, calls=None):
+       create_fails=False, list_fails=False, list_garbage=False, calls=None):
     """Answer every endpoint: the merge event, the repo, compare, issues."""
     tags = {"v1.1.316": RUNNING} if tags is None else tags
     statuses = {} if statuses is None else statuses
@@ -90,6 +90,10 @@ def gh(*, pr=MERGED_PR, tags=None, statuses=None, issues=(), filed=ISSUE_URL,
     def run(argv):
         calls.append(list(argv))
         if argv[0] == "issue" and argv[1] == "list":
+            if list_fails:
+                return 1, "", "gh: Server Error (HTTP 502)"
+            if list_garbage:
+                return 0, "not json at all", ""
             return 0, json.dumps(issues), ""
         if argv[0] == "issue" and argv[1] == "create":
             if create_fails:
@@ -240,18 +244,102 @@ def test_a_failed_filing_is_undecided_and_not_silence(test_db):
     assert run.undecided == 1
 
 
+def test_an_unchecked_dedupe_read_files_nothing_and_exits_one(test_db,
+                                                              monkeypatch):
+    """A gh outage must not read as "no existing follow-up" (duplicates)."""
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(image=OLD_IMAGE)]})[0]
+    gh_run, gh_calls = gh(tags={"v1.0.1": OLDER},
+                          statuses={f"{MERGE_COMMIT}...{OLDER}": "behind"},
+                          list_fails=True)
+
+    run = _sweep(test_db, kube=kube, gh_run=gh_run)
+
+    record = run.records[0]
+    assert (record.arm, record.action) == (dov.NOT_DEPLOYED,
+                                           dov.DEDUPE_UNCHECKED)
+    assert record.reason == dov.GH_FAILURE
+    assert ["issue", "create"] not in [call[:2] for call in gh_calls]
+    assert run.undecided == 1
+
+    monkeypatch.setattr(dov._deploy, "_run_kubectl", kube)
+    monkeypatch.setattr(dov._merge, "_run_gh", gh_run)
+    assert dov.main(["overdue"]) == 1
+
+
+def test_an_unparseable_dedupe_list_is_not_an_absence(test_db):
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(image=OLD_IMAGE)]})[0]
+    gh_run, gh_calls = gh(tags={"v1.0.1": OLDER},
+                          statuses={f"{MERGE_COMMIT}...{OLDER}": "behind"},
+                          list_garbage=True)
+
+    record = _sweep(test_db, kube=kube, gh_run=gh_run).records[0]
+
+    assert record.action == dov.DEDUPE_UNCHECKED
+    assert record.reason == dov.GH_UNPARSEABLE
+    assert ["issue", "create"] not in [call[:2] for call in gh_calls]
+
+
+def test_a_truncated_scan_cannot_prove_absence(test_db):
+    """A full page of unrelated issues proves "found", never "absent"."""
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(image=OLD_IMAGE)]})[0]
+    full_page = [{"number": n, "title": f"unrelated {n}", "url": "u"}
+                 for n in range(dov._FOLLOW_UP_SCAN_LIMIT)]
+    gh_run, gh_calls = gh(tags={"v1.0.1": OLDER},
+                          statuses={f"{MERGE_COMMIT}...{OLDER}": "behind"},
+                          issues=full_page)
+
+    record = _sweep(test_db, kube=kube, gh_run=gh_run).records[0]
+
+    assert record.action == dov.DEDUPE_UNCHECKED
+    assert record.reason == dov.SCAN_TRUNCATED
+    assert ["issue", "create"] not in [call[:2] for call in gh_calls]
+    # The scan limit has to exceed the fleet's measured app repos (210 / 593),
+    # because a follow-up that falls off the list is filed again every run.
+    assert dov._FOLLOW_UP_SCAN_LIMIT >= 1000
+    listed = [call for call in gh_calls if call[:2] == ["issue", "list"]][0]
+    assert listed[listed.index("--limit") + 1] == str(dov._FOLLOW_UP_SCAN_LIMIT)
+    assert listed[listed.index("--state") + 1] == "all"
+
+
+def test_a_created_issue_without_a_number_is_filed_not_failed(test_db):
+    """A created issue gh reports without a numeric tail is still created."""
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(image=OLD_IMAGE)]})[0]
+    odd_url = "https://github.com/bogocat/home-portal/issues/not-a-number"
+    gh_run, _ = gh(tags={"v1.0.1": OLDER},
+                   statuses={f"{MERGE_COMMIT}...{OLDER}": "behind"},
+                   filed=odd_url)
+
+    record = _sweep(test_db, kube=kube, gh_run=gh_run).records[0]
+
+    assert (record.action, record.issue_number) == (dov.FILED, None)
+    assert record.issue_url == odd_url
+
+
 # ── the arms that must not escalate ────────────────────────────
 
 
-def test_an_unreadable_cluster_does_not_escalate(test_db):
-    """ADR-003: a kubectl outage is not a deploy that failed."""
+def test_an_unreadable_cluster_does_not_escalate_but_is_a_failure(test_db):
+    """ADR-003: a kubectl outage is not a deploy that failed — but it exits 1.
+
+    ``deploy-unobservable`` is also the arm for a permanent absence (an unmapped
+    app, a moving tag), so the split has to be on the reason: an outage is a
+    transient read failure, and a sweep that exited 0 through it would be the
+    success-shaped failure this register exists to prevent.
+    """
     _insert(test_db)
     kube, _ = kubectl({"home-portal": "fail"})
     gh_run, gh_calls = gh()
 
-    record = _sweep(test_db, kube=kube, gh_run=gh_run).records[0]
+    run = _sweep(test_db, kube=kube, gh_run=gh_run)
+    record = run.records[0]
 
     assert (record.arm, record.action) == (dov.DEPLOY_UNOBSERVABLE, dov.NONE)
+    assert record.reason == "kubectl-failure"
+    assert (run.failures, run.undecided) == (1, 0)
     assert ["issue", "list"] not in [call[:2] for call in gh_calls]
     assert ["issue", "create"] not in [call[:2] for call in gh_calls]
 
