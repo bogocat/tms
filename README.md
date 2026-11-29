@@ -141,27 +141,31 @@ tms defect verify --pending [--dry-run] [--json]
 and this is the only writer of `verified_at`/`deployed_sha`. It reads the merge
 commit from the fix PR's merge event (`#168`'s boundary, re-read — the row does
 not store the commit), then asks whether the commit actually serving traffic
-**contains** it: `ahead`/`identical` verifies, `behind`/`diverged` does not.
-Containment, not equality — a later unrelated deploy still runs the fix.
+**contains** it: `ahead`/`identical` verifies, `behind` is the one status that
+proves the deploy has not happened, and `diverged` is unproven (non-ancestry is
+not non-deployment). Containment, not equality — a later unrelated deploy still
+runs the fix.
 
 | arm | fact | write |
 |---|---|---|
 | `verified` | the running commit contains the merge commit | sets `deployed_sha` + `verified_at` |
 | `already-verified` | the row already holds a verification | none (no reads) |
-| `not-deployed` | the running commit provably predates the merge | none — stays `fixed` |
+| `not-deployed` | the running commit provably predates the merge (`behind`) | none — stays `fixed` |
 | `no-merge` | `merged_at IS NULL` | none — the merge writer owns the row |
 | `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none (no reads) |
 | `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down) | none |
 | `merge-unresolved` | the PR's merge event cannot be re-read | none |
-| `containment-unproven` | the compare API decided neither way | none |
+| `containment-unproven` | the compare API decided neither way (`diverged` included) | none |
 
 `deployed_sha` and `verified_at` are written together, and migration 011 makes
 that a schema constraint (`verified_at IS NOT NULL ⇒ deployed_sha IS NOT NULL`):
 a verification without the sha that proves it is an unsupported assertion. Exit
-`0` = every visited row got a decided arm, `1` = an undecided one
-(`merge-unresolved`/`containment-unproven` — an outage must not be
-success-shaped), `2` = usage/validation/DB error. Status stays derived: a
-verified row reads `verified` in `defects_v` because `verified_at` moved.
+`0` = every visited row got a decided arm (not "something was verified" — a
+row with no detector is decided forever); `1` = an undecided arm
+(`merge-unresolved`/`containment-unproven`) **or** a transient read failure
+(`kubectl-failure`/`gh-failure`), because an outage must not be success-shaped;
+`2` = usage/validation/DB error. Status stays derived: a verified row reads
+`verified` in `defects_v` because `verified_at` moved.
 
 ### tms defect record-merge — the merge fact (tms#168)
 

@@ -276,18 +276,21 @@ RETURNING defect_id
 
 Containment, not equality (`ahead`/`identical`): after the fix merges, later
 commits may deploy, and the fix is still running — demanding equality would
-un-verify a fix on every subsequent deploy.
+un-verify a fix on every subsequent deploy. `behind` is the only status that
+proves the deploy did not happen; `diverged` (a rebase, squash or cherry-pick of
+the same change) is `containment-unproven` with `reason=diverged` and escalates
+nothing.
 
 | arm | fact | write |
 |---|---|---|
 | `verified` | running commit contains the merge commit | `deployed_sha` + `verified_at` |
 | `already-verified` | the row already holds a verification | none — no reads |
-| `not-deployed` | running commit provably predates the merge (`behind`/`diverged`) | none — stays `fixed` |
+| `not-deployed` | running commit provably predates the merge (compare `behind`) | none — stays `fixed` |
 | `no-merge` | `merged_at IS NULL` | none — #168's writer owns the row |
 | `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none — no reads |
 | `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down) | none |
-| `merge-unresolved` | the merge event cannot be re-read (gh failure, closed-unmerged) | none |
-| `containment-unproven` | the compare API decided neither way | none |
+| `merge-unresolved` | the merge event cannot be re-read (gh failure, closed-unmerged, `merged_at` with no `fix_pr`) | none |
+| `containment-unproven` | the compare API decided neither way — including `diverged`, which proves non-ancestry but not non-deployment | none |
 
 ```bash
 tms defect deployed-sha <repo> [--json]                 # evidence, read-only
@@ -301,6 +304,19 @@ the bounded wait and the follow-up issue built on it are #158's third part.
 `deploy-unobservable` is the ADR-003 case — an unreadable cluster may not be
 reported as a failed deploy. Status is never written: `verified` appears in
 `defects_v` because `verified_at` moved, and `regressed_at` still wins.
+
+Exit `0` means every visited row got a *decided* arm — not that anything was
+verified: a register whose only merged row carries no detector prints
+`no-detector` and exits `0` forever, and the counts line says so. Exit `1` is an
+undecided arm **or** a transient read failure (`kubectl-failure`/`gh-failure`),
+because an outage must not be success-shaped. A permanent absence
+(`no-deployment-registered`, `moving-tag`, `tag-unresolved`) is a decided fact
+and stays `0`.
+
+Applied by: `psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql`.
+Re-runnable: the constraint is added inside a `pg_constraint` guard and the
+comments replace themselves. The migration is **not applied to the live table**
+by #158.
 
 ## Adding a producer
 
