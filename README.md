@@ -182,19 +182,32 @@ tms defect overdue [--window-days N] [--dry-run] [--json]
 A fix may sit merged-but-unverified for **7 days** (`--window-days`): the
 legitimate path is ~3 minutes, but a window is what separates "Image Updater is
 slow" from "the deploy did not happen". Past the window, and only when the
-running commit **provably** predates the merge, it files one issue in the app's
-repo naming the app, the expected commit and the running one.
+running commit **provably predates** the merge (`behind` — `diverged` proves
+non-ancestry only and escalates nothing), it files one issue in the app's repo
+naming the app, the expected commit and the running one.
 
 | arm | fact | action |
 |---|---|---|
 | `within-window` | merged less than N days ago | none — no cluster read |
-| `not-deployed` | running commit provably predates the merge | files / `already-filed` / `would-file` |
-| `deploy-unobservable` | the cluster proved nothing | none — unreadable is not failed |
-| `deploy-observed` | the fix *is* running, the row is unstamped | none — the verifier's job |
+| `not-deployed` | running commit provably predates the merge | files / `already-filed` / `would-file` / `dedupe-unchecked` |
+| `deploy-unobservable` | the cluster proved nothing | none — unreadable is not failed (a `kubectl-failure`/`gh-failure` reason exits 1; a permanent absence does not) |
+| `deploy-observed` | the fix *is* running, the row is unstamped | none — the verifier's write converges it, not this sweep |
 
 No database column is written: the defect id in the follow-up's title is the
-dedupe key, so a second run finds its own issue and files nothing. Exit `0` =
-decided, `1` = undecided or a failed filing, `2` = usage/DB error.
+dedupe key, so a second run finds its own issue and files nothing. The dedupe
+read has three outcomes — found, proven absent, and **could not check** (a gh
+failure, an unparseable list, or a scan that returned its full 1000-issue page).
+"Could not check" is `action=dedupe-unchecked`, exit `1` and **nothing filed**:
+a daily sweep that read an outage as "no existing issue" would duplicate every
+overdue row and report success.
+
+`--state all` is the deliberate final-close contract: closing a follow-up ends
+escalation for that row, and reopening it (or filing by hand) resumes it. The
+sweep does not reopen or comment — that is a notification subsystem, explicitly
+out of scope.
+
+Exit `0` = every visited row got a decided arm, `1` = an undecided arm, a failed
+filing, an unchecked dedupe, or a transient read failure, `2` = usage/DB error.
 
 ### tms defect record-merge — the merge fact (tms#168)
 
