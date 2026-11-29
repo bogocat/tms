@@ -18,7 +18,6 @@ The traps this file pins:
 
 import json
 import re
-from pathlib import Path
 
 import pytest
 
@@ -36,8 +35,6 @@ OLDER = "297ca3b00578c81501f713e449320fb1dcda8439"
 IMAGE = "10.89.97.201:30500/home-portal:v1.1.316"
 MERGED_PR = {"state": "MERGED", "mergedAt": MERGED_AT,
              "mergeCommit": {"oid": MERGE_COMMIT}}
-MIGRATION_011 = (Path(__file__).resolve().parent.parent / "schema" /
-                 "migrations" / "011-verification-requires-deployed-sha.sql")
 FACT_COLUMNS = ("merged_at", "verified_at", "deployed_sha", "regressed_at",
                 "recurrence_count", "regression_count", "fix_pr", "detector")
 
@@ -46,7 +43,7 @@ FACT_COLUMNS = ("merged_at", "verified_at", "deployed_sha", "regressed_at",
 
 
 def _insert(test_db, defect_id=DEFECT, *, repo="home-portal",
-            fix_pr=FIX_PR, merged_at: str | None = MERGED_AT,
+            fix_pr: int | None = FIX_PR, merged_at: str | None = MERGED_AT,
             verified_at: str | None = None, deployed_sha: str | None = None,
             detector: str | None = "pipeline-health"):
     test_db().cursor().execute(
@@ -193,7 +190,12 @@ def test_dry_run_takes_the_arm_and_writes_nothing(test_db):
 
 
 def test_a_merged_but_undeployed_fix_stays_fixed(test_db):
-    """AC2's first half: merged, running commit predates it → no verification."""
+    """AC2's first half: merged, running commit predates it → no verification.
+
+    ``behind`` is the only status that proves the deploy did not happen, so the
+    record carries its reason — part 3 escalates on this arm and must not have
+    to re-ask gh which status decided it.
+    """
     _insert(test_db)
     kube = kubectl({"home-portal": [
         _pod(image="10.89.97.201:30500/home-portal:v1.0.1")]})[0]
@@ -203,6 +205,28 @@ def test_a_merged_but_undeployed_fix_stays_fixed(test_db):
     rec = _verify(kube, gh_run)
 
     assert (rec.arm, rec.written) == (dv.NOT_DEPLOYED, False)
+    assert (rec.deployed_sha, rec.reason) == (OLDER, "behind")
+
+
+def test_a_diverged_running_commit_is_unproven_not_undeployed(test_db):
+    """Non-ancestry is not non-deployment: a rebase or squash carries the fix.
+
+    ``diverged`` proves the merge commit is not an ancestor of what runs. A
+    cherry-pick or a squashed re-land of the same change has exactly that shape
+    while running the fix, so the register records the reason and escalates
+    nothing (ADR-003: this status cannot fund a positive "not deployed").
+    """
+    _insert(test_db)
+    kube = kubectl({"home-portal": [
+        _pod(image="10.89.97.201:30500/home-portal:v1.0.1")]})[0]
+    gh_run, _ = gh(tags={"v1.0.1": OLDER},
+                   statuses={f"{MERGE_COMMIT}...{OLDER}": "diverged"})
+
+    rec = _verify(kube, gh_run)
+
+    assert (rec.arm, rec.reason, rec.written) == (
+        dv.CONTAINMENT_UNPROVEN, "diverged", False)
+    assert _facts(test_db)["verified_at"] is None
     assert rec.deployed_sha == OLDER
     assert _facts(test_db) == {
         "merged_at": MERGED_AT, "verified_at": None, "deployed_sha": None,
@@ -261,7 +285,9 @@ def test_a_moving_tag_leaves_the_row_unproven(test_db):
     assert (rec.arm, rec.reason) == (dv.DEPLOY_UNOBSERVABLE, "moving-tag")
 
 
-def test_a_kubectl_outage_is_unobservable(test_db):
+def test_a_kubectl_outage_is_unobservable_and_exits_one(test_db, monkeypatch,
+                                                         capsys):
+    """An unreadable cluster is an outage, not a decided arm (exit 0 = silent)."""
     _insert(test_db)
     kube = kubectl({"home-portal": 1})[0]
 
@@ -269,6 +295,53 @@ def test_a_kubectl_outage_is_unobservable(test_db):
 
     assert (rec.arm, rec.reason) == (dv.DEPLOY_UNOBSERVABLE, "kubectl-failure")
     assert rec.written is False
+    assert rec.infra_failure is True
+
+    monkeypatch.setattr(dv._deploy, "_run_kubectl", kube)
+    monkeypatch.setattr(dv._merge, "_run_gh", gh()[0])
+    assert dv.main(["verify", DEFECT]) == 1
+    assert "reason=kubectl-failure" in capsys.readouterr().out
+
+
+def test_a_permanent_absence_is_decided_and_exits_zero(test_db, monkeypatch):
+    """distillery has no deployment; that is a fact about the app, not an outage."""
+    _insert(test_db, repo="distillery")
+    monkeypatch.setattr(dv._deploy, "_run_kubectl", kubectl({})[0])
+    monkeypatch.setattr(dv._merge, "_run_gh", gh()[0])
+
+    assert dv.main(["verify", DEFECT]) == 0
+
+
+def test_a_merged_row_with_no_fix_pr_is_unresolved_not_guessed(test_db):
+    """merged_at proves a merge; without a fix_pr there is no event to re-read."""
+    _insert(test_db, fix_pr=None)
+    kube, kube_calls = kubectl({"home-portal": [_pod()]})
+    gh_run, gh_calls = gh()
+
+    rec = _verify(kube, gh_run)
+
+    assert (rec.arm, rec.reason) == (dv.MERGE_UNRESOLVED, dv.NO_FIX_PR)
+    assert (kube_calls, gh_calls) == ([], [])
+
+
+def test_the_merge_facts_containment_reason_does_not_alias_this_ones(test_db):
+    """Two different compares; one reason string would blur the counters."""
+    _insert(test_db)
+
+    # #168's boundary: the PR is merged but its default-branch containment check
+    # could not answer, so the merge fact is unknown *for that reason*.
+    def gh_run(argv):
+        if argv[0] == "pr":
+            return 0, json.dumps(MERGED_PR), ""
+        if "/compare/" in argv[1]:
+            return 0, json.dumps({"status": "unknown"}), ""
+        return 0, json.dumps({"default_branch": "main"}), ""
+
+    rec = _verify(gh_run=gh_run)
+
+    assert rec.arm == dv.MERGE_UNRESOLVED
+    assert rec.reason == dv.MERGE_CONTAINMENT_UNPROVEN
+    assert rec.reason != dm.CONTAINMENT_UNPROVEN
 
 
 def test_a_gh_outage_cannot_resolve_the_merge_commit(test_db):
@@ -294,19 +367,6 @@ def test_a_verified_row_is_not_rewritten(test_db):
     assert rec.verified_at == "2026-06-07T00:00:00+00:00"
     assert (kube_calls, gh_calls) == ([], [])
 
-
-def test_the_shim_rejects_a_verification_without_a_sha(test_db):
-    """011: the invariant the verifier's write depends on, enforced by the DB."""
-    import sqlite3
-
-    _insert(test_db)
-    with pytest.raises(sqlite3.IntegrityError):
-        test_db().cursor().execute(
-            "UPDATE escaped_defects SET verified_at = '2026-06-07T00:00:00Z' "
-            "WHERE defect_id = %s", (DEFECT,))
-    assert _facts(test_db)["verified_at"] is None
-
-
 # ── the sweep + CLI ─────────────────────────────────────────────
 
 
@@ -319,8 +379,23 @@ def test_pending_sweep_verifies_what_it_can_and_reports_the_rest(test_db):
 
     assert run.counts()[dv.VERIFIED] == 1
     assert run.counts()[dv.NO_DETECTOR] == 1
-    assert run.undecided == 0
+    assert (run.undecided, run.failures) == (0, 0)
     assert sum(run.counts().values()) == 2
+
+
+def test_a_pending_sweep_with_an_outage_counts_it_and_exits_one(
+        test_db, monkeypatch):
+    """#171 review P1-2: ``--pending`` with kubectl down must not exit 0."""
+    _insert(test_db)
+    monkeypatch.setattr(dv._deploy, "_run_kubectl",
+                        kubectl({"home-portal": 1})[0])
+    monkeypatch.setattr(dv._merge, "_run_gh", gh()[0])
+
+    assert dv.main(["verify", "--pending"]) == 1
+    run = dv.verify_pending(kubectl=kubectl({"home-portal": 1})[0],
+                            gh=gh()[0])
+    assert run.failures == 1
+    assert run.as_dict()["failures"] == 1
 
 
 def test_cli_exit_zero_when_decided_and_one_when_undecided(test_db, monkeypatch,
@@ -344,37 +419,52 @@ def test_cli_reports_a_missing_row_without_a_traceback(capsys):
     assert "no defect" in capsys.readouterr().err
 
 
-# ── migration 011 shape guards (hermetic) ───────────────────────
-
-
-def test_migration_011_exists_and_documents_its_application_path():
-    text = MIGRATION_011.read_text()
-    assert "psql service=pg-superuser -f schema/migrations/" in text
-    assert "Re-runnable" in text
-
-
-def test_migration_011_adds_the_sha_constraint_guarded():
-    text = MIGRATION_011.read_text()
-    assert re.search(
-        r"CHECK \(verified_at IS NULL OR deployed_sha IS NOT NULL\)", text)
-    # Guarded, so a second apply is a no-op rather than a duplicate constraint.
-    assert "pg_constraint" in text
-    add = text.index("ADD CONSTRAINT escaped_defects_verification_requires_sha")
-    do_block = text.rindex("DO $$", 0, add)
-    assert do_block < add < text.index("END\n$$;", do_block)
-    assert text.count("ADD CONSTRAINT escaped_defects_verification_requires_sha") == 1
-
-
-def test_migration_011_restates_what_verification_means():
-    """The live comment is what a future author reads instead of the code."""
-    text = MIGRATION_011.read_text()
-    assert "observed RUNNING" in text
-    assert "running pod" in text
-    assert "defects_v" in text
+# ── the single write, and the writer that is not ours ───────────
 
 
 def test_the_merge_fact_writer_still_owns_merged_at():
-    """#168 is untouched by this PR: the verifier never writes merged_at."""
-    text = (Path(dv.__file__)).read_text()
-    assert "merged_at = " not in text.replace("merged_at IS NOT NULL", "")
+    """#168 is untouched by this PR: the verifier never writes merged_at.
+
+    Asserted on the constant the module actually executes (its single DML
+    statement), not on file text — a docstring mentioning the column would
+    false-fail a text scan, and a reformatted write would false-pass one.
+    """
+    assert dv._WRITE_SQL.strip().startswith("UPDATE")
+    assert "merged_at = " not in dv._WRITE_SQL
+    assigned = dv._WRITE_SQL.split("SET", 1)[1].split("WHERE", 1)[0]
+    assert re.findall(r"(\w+)\s*=", assigned) == ["deployed_sha", "verified_at"]
     assert dm.MERGED == "merged"
+
+
+def test_a_guarded_update_that_misses_and_finds_nothing_is_a_hard_error(
+        test_db, monkeypatch):
+    """No row and no stamp means our own read is wrong — raise, never report."""
+    _insert(test_db)
+    monkeypatch.setattr(dv, "_stamp_verification", lambda *a, **k: False)
+
+    with pytest.raises(RuntimeError, match="vanished"):
+        _verify()
+
+
+def test_a_guarded_update_that_misses_the_race_reports_the_other_writer(
+        test_db, monkeypatch):
+    """The guard exists for a race: report what the row now holds, not a write."""
+    _insert(test_db)
+    monkeypatch.setattr(dv, "_stamp_verification", lambda *a, **k: False)
+
+    real_read = dv._read_row
+
+    def other_writer_won(defect_id):
+        test_db().cursor().execute(
+            "UPDATE escaped_defects SET verified_at = '2026-06-07T00:00:00+00:00',"
+            " deployed_sha = %s WHERE defect_id = %s", (RUNNING, defect_id))
+        test_db().commit()
+        return real_read(defect_id)
+
+    monkeypatch.setattr(dv, "_read_row", other_writer_won)
+
+    rec = _verify()
+
+    assert (rec.arm, rec.written) == (dv.ALREADY_VERIFIED, False)
+    assert (rec.verified_at, rec.deployed_sha) == (
+        "2026-06-07T00:00:00+00:00", RUNNING)

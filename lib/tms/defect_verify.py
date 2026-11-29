@@ -36,8 +36,8 @@ arm                     fact / write
 ``verified``            running commit contains the merge → sets
                         ``deployed_sha`` + ``verified_at``
 ``already-verified``    the row already holds a verification (no-op)
-``not-deployed``        running commit provably does *not* contain the merge
-                        (compare ``behind``/``diverged``) — stays ``fixed``
+``not-deployed``        running commit provably *predates* the merge
+                        (compare ``behind`` only) — stays ``fixed``
 ``no-merge``            ``merged_at IS NULL``: the merge arm owns that row
 ``no-detector``         ``detector IS NULL``: 008 forbids ``verified_at`` on a
                         row with no re-runnable check, so nothing may be written
@@ -46,13 +46,31 @@ arm                     fact / write
 ``merge-unresolved``    the PR's merge event cannot be re-read (gh failure,
                         closed-unmerged, absent merge commit)
 ``containment-unproven`` the compare API returned neither a containing nor a
-                        non-containing status
+                        non-containing status (``diverged`` included, see below)
 ======================  =====================================================
 
 Only ``not-deployed`` is a positive statement that the deploy has not happened,
 and only that arm may escalate — the bounded wait and the follow-up issue are
 part 3. ``deploy-unobservable`` is the ADR-003 case: absent evidence may not
 select the negative claim.
+
+``behind`` versus ``diverged``
+------------------------------
+``behind`` proves the running commit predates the merge, which is the one
+positive "this deploy has not happened". ``diverged`` proves only that the merge
+commit is not an ancestor of what runs, and a rebase, a squash or a cherry-pick
+of the same change leaves exactly that shape while carrying the fix — so it is
+``containment-unproven`` with ``reason=diverged``, recorded and never escalated.
+
+Exit status
+-----------
+Exit `0` means every visited row got a *decided* arm; it does not mean anything
+was verified (a register whose only merged row has no detector prints
+``no-detector`` and exits 0 forever, and that is honest — the counts line is the
+report). Exit `1` is an undecided arm **or** a transient read failure
+(``kubectl-failure``/``gh-failure``): an outage must not be success-shaped. A
+permanent absence (``no-deployment-registered``, ``moving-tag``,
+``tag-unresolved``) is a decided fact about an app and stays `0`.
 
 The single write
 ----------------
@@ -107,8 +125,33 @@ ARMS = (VERIFIED, ALREADY_VERIFIED, NOT_DEPLOYED, NO_MERGE, NO_DETECTOR,
 #: and 0 for every other, because a decided "not deployed" is not an error.
 UNDECIDED = frozenset({MERGE_UNRESOLVED, CONTAINMENT_UNPROVEN})
 
-#: ``compare`` statuses that prove the merge commit is *not* in what runs.
-NON_CONTAINING_STATUSES = frozenset({"behind", "diverged"})
+#: The two states a *read* can prove.
+CONTAINS = "contains"
+DOES_NOT_CONTAIN = "does-not-contain"
+
+#: The one compare status that proves the running commit *predates* the merge.
+#: ``diverged`` is deliberately **not** here: it proves the merge commit is not
+#: an ancestor of what runs, which is not the same fact as "this deploy did not
+#: happen" — a rebase, a squash or a cherry-pick of the same change leaves a
+#: running commit that diverges from the merge sha while carrying the fix. Only
+#: ``behind`` may escalate to a follow-up (part 3); ``diverged`` is recorded as
+#: unproven so the register cannot over-claim.
+NOT_CONTAINING_STATUS = "behind"
+DIVERGED_STATUS = "diverged"
+
+#: Reasons the containment check itself could not decide.
+COMPARE_UNPROVEN = "compare-unproven"
+
+#: #168's containment check (merge commit vs the default branch) uses the same
+#: word as this module's check (running commit vs the merge commit). They are
+#: different reads, so the merge-fact failure is reported under its own reason.
+MERGE_CONTAINMENT_UNPROVEN = "merge-containment-unproven"
+
+#: Reasons that mean "the tooling could not answer" rather than a fact about the
+#: app. An outage must not exit 0 — that is the success-shaped failure this
+#: register exists to prevent. Read from the reason, not the arm: ``unmapped``
+#: and ``moving-tag`` are also unobservable and must stay non-failures.
+TRANSIENT_REASONS = _deploy.TRANSIENT_REASONS
 
 NO_FIX_PR = "merged-with-no-fix-pr"
 
@@ -198,6 +241,18 @@ class VerifyRecord:
             parts.append("(dry run — nothing written)")
         return " ".join(parts)
 
+    @property
+    def infra_failure(self):
+        """True when the read failed for a transient reason (an outage).
+
+        The *arm* cannot carry this: ``unmapped`` and ``moving-tag`` are also
+        ``deploy-unobservable`` and are permanent, benign facts about an app.
+        Only the reason separates "kubectl is down" from "this app has no
+        deployment", so the exit status reads the reason.
+        """
+        return (self.arm == DEPLOY_UNOBSERVABLE
+                and self.reason in TRANSIENT_REASONS)
+
 
 @dataclass(frozen=True)
 class VerifyRun:
@@ -216,9 +271,15 @@ class VerifyRun:
     def undecided(self):
         return sum(1 for record in self.records if record.arm in UNDECIDED)
 
+    @property
+    def failures(self):
+        """Rows whose read failed for a transient reason (kubectl/gh outage)."""
+        return sum(1 for record in self.records if record.infra_failure)
+
     def as_dict(self):
         return {
             "counts": self.counts(),
+            "failures": self.failures,
             "records": [record.as_dict() for record in self.records],
             "dry_run": self.dry_run,
         }
@@ -240,24 +301,45 @@ def _iso(value):
     return str(value)
 
 
-def contains_merge(repo, merge_commit, running_sha, *, runner=None):
-    """``True`` / ``False`` when the compare API decides, ``None`` when not.
+def containment(repo, merge_commit, running_sha, *, runner=None):
+    """``(state, reason)`` for the compare API's answer about what is running.
 
-    ``True`` means the running commit contains the merge commit (``ahead`` or
-    ``identical``, or the same sha outright); ``False`` means it provably does
-    not (``behind``/``diverged``). ``None`` is "unproven" and must never be
-    read as either — a gh outage would otherwise quietly un-verify a fix.
+    ``(CONTAINS, status)`` when the running commit contains the merge commit
+    (``ahead``/``identical``, or the same sha outright); ``(DOES_NOT_CONTAIN,
+    "behind")`` only when the running commit provably **predates** it;
+    ``(CONTAINMENT_UNPROVEN, reason)`` for everything else — including
+    ``diverged``, which proves non-ancestry but not non-deployment.
+
+    The reason is returned with the decided answers too, so a ``not-deployed``
+    row records *which* status proved it and part 3 never has to re-ask gh.
     """
     if merge_commit == running_sha:
-        return True
+        return CONTAINS, "identical"
     payload = _merge._gh_json(
         runner or _merge._run_gh,
         ["api", f"repos/{_merge._gh_slug(repo)}/compare/"
                 f"{merge_commit}...{running_sha}"])
     status = (payload or {}).get("status")
     if status in _merge.CONTAINING_STATUSES:
+        return CONTAINS, status
+    if status == NOT_CONTAINING_STATUS:
+        return DOES_NOT_CONTAIN, status
+    if status == DIVERGED_STATUS:
+        return CONTAINMENT_UNPROVEN, DIVERGED_STATUS
+    return CONTAINMENT_UNPROVEN, COMPARE_UNPROVEN
+
+
+def contains_merge(repo, merge_commit, running_sha, *, runner=None):
+    """``True`` / ``False`` when the compare API decides, ``None`` when not.
+
+    A convenience over :func:`containment` for callers that only need the
+    three-way answer; the reason is what the register records.
+    """
+    state, _reason = containment(repo, merge_commit, running_sha,
+                                 runner=runner)
+    if state == CONTAINS:
         return True
-    if status in NON_CONTAINING_STATUSES:
+    if state == DOES_NOT_CONTAIN:
         return False
     return None
 
@@ -284,6 +366,14 @@ def _stamp_verification(defect_id, deployed_sha, verified_at):
             row = cur.fetchone()
         conn.commit()
     return row is not None
+
+
+def _merge_reason(fact):
+    """#168's reason, disambiguated so two different checks do not collide."""
+    reason = fact.reason or fact.arm
+    if reason == _merge.CONTAINMENT_UNPROVEN:
+        return MERGE_CONTAINMENT_UNPROVEN
+    return reason
 
 
 # ── the verification ────────────────────────────────────────────
@@ -315,7 +405,7 @@ def _record_for_row(row, *, kubectl, gh, dry_run):
     fact = _merge.resolve_merge_fact(repo, fix_pr, runner=gh)
     if fact.arm != _merge.MERGED:
         return VerifyRecord(MERGE_UNRESOLVED, defect_id, repo, fix_pr,
-                            reason=fact.reason or fact.arm, dry_run=dry_run)
+                            reason=_merge_reason(fact), dry_run=dry_run)
 
     evidence = _deploy.deploy_evidence(repo, kubectl=kubectl, gh=gh)
     if not evidence.resolved:
@@ -325,16 +415,21 @@ def _record_for_row(row, *, kubectl, gh, dry_run):
                             dry_run=dry_run)
 
     deployed_sha = evidence.deployed_sha
-    containment = contains_merge(repo, fact.merge_commit, deployed_sha,
-                                 runner=gh)
-    if containment is None:
+    state, reason = containment(repo, fact.merge_commit, deployed_sha,
+                                runner=gh)
+    if state == CONTAINMENT_UNPROVEN:
+        # Nothing proved either answer. ``diverged`` lands here on purpose: it
+        # proves the merge is not an ancestor of what runs, not that the deploy
+        # did not happen, so it is recorded with its reason and never escalated.
         return VerifyRecord(CONTAINMENT_UNPROVEN, defect_id, repo, fix_pr,
                             merge_commit=fact.merge_commit,
-                            deployed_sha=deployed_sha, dry_run=dry_run)
-    if containment is False:
+                            deployed_sha=deployed_sha, reason=reason,
+                            dry_run=dry_run)
+    if state == DOES_NOT_CONTAIN:
         return VerifyRecord(NOT_DEPLOYED, defect_id, repo, fix_pr,
                             merge_commit=fact.merge_commit,
-                            deployed_sha=deployed_sha, dry_run=dry_run)
+                            deployed_sha=deployed_sha, reason=reason,
+                            dry_run=dry_run)
 
     verified_at = _iso(_now())
     if dry_run:
@@ -393,9 +488,12 @@ def _build_parser():
                     "traffic, and set deployed_sha + verified_at. Writes no "
                     "other column; status stays derived. Arms: "
                     + ", ".join(ARMS) + ".",
-        epilog="Exit 0 = every visited row got a decided arm; 1 = at least one "
-               "undecided arm (merge-unresolved / containment-unproven — "
-               "nothing written); 2 = usage, validation or database error.",
+        epilog="Exit 0 = every visited row got a decided arm; 1 = an undecided "
+               "arm (merge-unresolved / containment-unproven — nothing "
+               "written) or a transient read failure (kubectl-failure / "
+               "gh-failure — an outage must not be success-shaped); "
+               "2 = usage, validation or database error. Exit 0 is not "
+               "progress: a no-detector row is decided forever.",
     )
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("defect_id", nargs="?", default=None,
@@ -427,10 +525,12 @@ def main(argv=None):
                 counts = run.counts()
                 print("counts " + " ".join(
                     f"{arm}={counts[arm]}" for arm in ARMS))
-            return 1 if run.undecided else 0
+                if run.failures:
+                    print(f"failures={run.failures}")
+            return 1 if (run.undecided or run.failures) else 0
         record = verify_defect(str(args.defect_id), dry_run=args.dry_run)
         print(json.dumps(record.as_dict()) if args.json else record)
-        return 1 if record.arm in UNDECIDED else 0
+        return 1 if (record.arm in UNDECIDED or record.infra_failure) else 0
     except Exception as exc:  # noqa: BLE001 — the CLI's edge, by design
         if os.environ.get("TMS_DEBUG"):
             raise
