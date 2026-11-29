@@ -273,7 +273,7 @@ unconstrained — do not assume the one-row invariant covers NULL-fingerprint ro
 | status | the fact the row proves |
 |---|---|
 | `regressed` | `regressed_at` — a detector saw the bug come back after a merged fix |
-| `verified` | `verified_at` — a detector passed against the deployed fix |
+| `verified` | `verified_at` + `deployed_sha` — the merged fix was observed **running** as exactly that commit (tms#158) |
 | `fixed` | `merged_at` — a fix is merged |
 | `fix-proposed` | `fix_pr` names a fix PR; the merge is unproven |
 | `new` | discovery only |
@@ -283,10 +283,11 @@ re-fix clears `regressed_at`, and `regression_count` keeps the history. The
 counter is incremented by **intake, at detection** — the sighting of a verified
 row that sets `regressed_at` — so one regression is counted once. The re-fix
 writer must not touch it (migration 010 replaced the column comment that said the
-reverse; #158/#159 own the clearing side). `detector`, `merged_at` and
-`regressed_at` are cross-checked by constraints — a row cannot report a
-regression it has no detector for, nor a regression/verification of a fix it
-never merged.
+reverse; #158/#159 own the clearing side). `detector`, `merged_at`,
+`regressed_at` and the `verified_at`/`deployed_sha` pair are cross-checked by
+constraints — a row cannot report a regression it has no detector for, nor a
+regression/verification of a fix it never merged, and it cannot claim a
+verification without the commit that was running (migration 011).
 
 `detector` is nullable on purpose: a defect with no re-runnable check may not
 claim automatic regression detection, and the schema enforces the
@@ -302,11 +303,14 @@ fact the `fix_pr`-is-not-`fixed` rule exists to prevent.
 
 ```bash
 # Apply (documented path) — in order; an operator who stops at 008 leaves the
-# register unable to accept a detector-filed row, and one who stops at 009
-# leaves the regression counter documented as the re-fix writer's business.
+# register unable to accept a detector-filed row, one who stops at 009 leaves
+# the regression counter documented as the re-fix writer's business, and one who
+# stops at 010 leaves a verification free to claim a fix was running without
+# recording which commit was running.
 psql service=pg-superuser -f schema/migrations/008-defect-fingerprint.sql
 psql service=pg-superuser -f schema/migrations/009-defect-intake-nullable.sql
 psql service=pg-superuser -f schema/migrations/010-defect-regression-count-semantics.sql
+psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql
 
 # What the register currently says
 psql service=bogocat_ro \

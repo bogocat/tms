@@ -41,7 +41,7 @@ def _apply_migrations(service, db):
 
 @pytest.fixture()
 def intake_db(tmp_path, monkeypatch):
-    """A throwaway database at 001→010, wired into intake's connection path."""
+    """A throwaway database at 001→011, wired into intake's connection path."""
     service = os.environ.get(SERVICE_ENV)
     if not service:
         pytest.skip(f"set {SERVICE_ENV} to run the real-postgres intake contract")
