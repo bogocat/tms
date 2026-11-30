@@ -197,6 +197,49 @@ decided arm; `1` = at least one `unknown`; `2` = usage, validation or database
 error. A defect with no `fix_pr` has no merge event to resolve: `--pending` skips
 it and an explicit id exits `2`.
 
+## tms defect deployed-sha — what is actually running (tms#158)
+
+```bash
+tms defect deployed-sha <repo> [--json]
+```
+
+The read half of verification: `merged_at` proves a fix merged, this resolves the
+commit **serving traffic**. The source is the running pod's container image
+(`kubectl get pods -n <ns> -o json`), never `deployment.yaml` or
+`kustomization.yaml` — `newTag` overrides the manifest tag for every kustomized
+app, so a manifest read reports a tag nobody pulled. The tag is then resolved to
+the commit it was built from (`gh api repos/<slug>/commits/<tag>`); the fleet
+does not serve sha tags, and a moving tag (`latest`) is refused rather than
+resolved.
+
+| arm | fact |
+|---|---|
+| `resolved` | one commit across the workload's live pods |
+| `unmapped` | no K8s deployment registered for the repo (listed in `DEPLOYMENTS`) |
+| `unreadable` | kubectl failed, no `Running` pod, or the app container is absent |
+| `unresolvable` | the image names no commit: no tag, a moving tag, or an unreadable/unpublished one |
+| `split` | workloads (or replicas) served different commits — a partial rollout |
+
+| reason | HTTP | read |
+|---|---|---|
+| `tag-unresolved` | 422 | decided: the repo publishes no such tag |
+| `repo-unreadable` | 404 | outage: the repo is absent or not visible to this token |
+| `gh-failure` | 127 / else | outage: rate limit, 5xx, rejected token, no `gh` |
+
+Only `tag-unresolved` is a fact about the app. `repo-unreadable` and
+`gh-failure` are in `TRANSIENT_REASONS` — the frozenset the verifier and the
+sweep alias — so an outage is never recorded as a per-row fact. None of the
+absent arms means "not deployed": absence of evidence may not select a negative
+claim (ADR-003). Exit `0` = `resolved`, `1` = any other arm, `2` = usage error;
+no database is touched.
+
+```bash
+$ tms defect deployed-sha home-portal
+resolved repo=home-portal deployed_sha=ccb83dd5… image=10.89.97.201:30500/home-portal:v1.1.316 workloads=home-portal
+$ tms defect deployed-sha palimpsest
+unresolvable repo=palimpsest image=…/palimpsest-api:v1.0.13 reason=tag-unresolved
+```
+
 ## Adding a producer
 
 1. Choose a detector id (slug) and a signal vocabulary; write the fingerprints

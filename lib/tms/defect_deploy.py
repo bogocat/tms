@@ -93,28 +93,41 @@ CONTAINER_ABSENT = "container-absent"
 TAG_ABSENT = "tag-absent"
 MOVING_TAG = "moving-tag"
 TAG_UNRESOLVED = "tag-unresolved"
+REPO_UNREADABLE = "repo-unreadable"
 GH_FAILURE = "gh-failure"
 WORKLOADS_DISAGREE = "workloads-disagree"
 NO_DEPLOYMENT = "no-deployment-registered"
 
 #: Reasons that mean "the tooling could not answer", as distinct from a fact
-#: about the app. A gh outage and an unpublished tag both leave the arm
-#: ``unresolvable``, but only the first is an outage a cron must not mistake for
-#: a healthy sweep — so the reason, not the arm, is what an exit status reads.
-TRANSIENT_REASONS = frozenset({KUBECTL_FAILURE, GH_FAILURE})
+#: about the app. A gh outage, an unreadable repo and an unpublished tag all
+#: leave the arm ``unresolvable``, but only the first two are outages a cron must
+#: not mistake for a healthy sweep — so the reason, not the arm, is what an exit
+#: status reads (#171's verifier and #173's sweep alias this frozenset).
+TRANSIENT_REASONS = frozenset({KUBECTL_FAILURE, GH_FAILURE, REPO_UNREADABLE})
 
 _ARM_FOR_REASON = {
     WORKLOADS_DISAGREE: SPLIT,
     TAG_ABSENT: UNRESOLVABLE,
     MOVING_TAG: UNRESOLVABLE,
     TAG_UNRESOLVED: UNRESOLVABLE,
+    REPO_UNREADABLE: UNRESOLVABLE,
     GH_FAILURE: UNRESOLVABLE,
 }
 
-#: HTTP statuses that are a gh *answer* about this tag rather than a gh failure:
-#: GitHub returns 404/422 for a ref that is not in the repo's history. Anything
-#: else (429, 5xx, a token the API rejects) is the outage case.
-_TAG_ABSENT_HTTP = ("(HTTP 404)", "(HTTP 422)")
+#: The **only** status that is a gh *answer* about this ref. Measured with the
+#: real ``gh`` against this fleet (2026-11-29): an unknown ref in a repo the
+#: token can read is always 422 — ``palimpsest:v1.0.13``, ``home-portal:v0.0.0-nope``
+#: and ``tms:nonexistent-tag-xyz`` all return
+#: ``gh: No commit found for SHA: <tag> (HTTP 422)``.
+_TAG_ABSENT_HTTP = ("(HTTP 422)",)
+
+#: 404 is not an answer about the ref. GitHub returns it when the **repo** is
+#: absent or invisible to this token (``bogocat/nonexistent-xyz`` → 404; a valid
+#: but unscoped token also gets 404, while a bogus one gets 401 ``Bad
+#: credentials``). A wrong slug in :data:`DEPLOYMENTS` or a lost repo grant must
+#: therefore never be recorded as "their CI does not tag its releases" — that is
+#: a permanent, decided claim produced by a check that could not falsify it.
+_REPO_UNREADABLE_HTTP = ("(HTTP 404)",)
 
 #: Tags that name no commit by construction. ``latest`` is what garmin-doctor's
 #: api serves today; reading it as "the newest commit" would be an assertion
@@ -288,6 +301,26 @@ class _Pods:
         return self._cache[namespace]
 
 
+class _Commits:
+    """Tag → commit, cached for one evidence read.
+
+    An app served by two workloads resolves the same tag twice (palimpsest's
+    api and web both run ``v1.0.13``), and gh quota is exactly what produces
+    ``gh-failure`` — so the answer, failures included, is memoised the way the
+    pod list is.
+    """
+
+    def __init__(self, runner):
+        self.runner = runner
+        self._cache = {}
+
+    def resolve(self, repo, tag):
+        key = (repo, tag)
+        if key not in self._cache:
+            self._cache[key] = resolve_commit(repo, tag, runner=self.runner)
+        return self._cache[key]
+
+
 def parse_image(ref):
     """``(name, tag)`` for an image reference. A digest is not a tag."""
     name, _, _digest = (ref or "").partition("@")
@@ -305,13 +338,21 @@ def _is_tag_absent_answer(returncode, stderr):
     """True when gh answered "no such ref" rather than failing to answer.
 
     ``gh api`` exits non-zero for both, so the exit code alone cannot tell a gh
-    outage from an unpublished tag. 404/422 are GitHub's answer about *this
-    ref*; 127 is ``_run_gh``'s "could not run gh at all"; everything else
-    (429, 5xx, rejected token) is the outage.
+    outage from an unpublished tag. Only 422 is GitHub's answer about *this ref*
+    (see :data:`_TAG_ABSENT_HTTP`); 404 belongs to the repo, not the ref, and is
+    handled by :func:`_is_repo_unreadable_answer`; 127 is ``_run_gh``'s "could
+    not run gh at all"; everything else (429, 5xx, rejected token) is the outage.
     """
     if returncode == 0:
         return False
     return any(marker in (stderr or "") for marker in _TAG_ABSENT_HTTP)
+
+
+def _is_repo_unreadable_answer(returncode, stderr):
+    """True when gh could not see the *repo*, so the tag was never asked about."""
+    if returncode == 0:
+        return False
+    return any(marker in (stderr or "") for marker in _REPO_UNREADABLE_HTTP)
 
 
 def resolve_commit(repo, tag, *, runner=None):
@@ -321,10 +362,17 @@ def resolve_commit(repo, tag, *, runner=None):
     reason, not an exception: an absent mapping is a fact to report, and the
     caller must never substitute "the branch head" for it.
 
-    ``tag-unresolved`` means the repo does not publish this tag; ``gh-failure``
-    means gh could not answer. Collapsing the second into the first is an
-    assertion from a check that could not have falsified it (a 429 or an
-    expired token would be recorded as "their CI does not tag its releases").
+    Three ways to come back empty-handed, and they are not interchangeable:
+
+    ``tag-unresolved`` (422)      the repo publishes no such tag — decided.
+    ``repo-unreadable`` (404)     the repo itself was not visible — an outage.
+    ``gh-failure``    (anything
+                      else, incl. 127)
+                                  gh could not answer — an outage.
+
+    Collapsing either outage into ``tag-unresolved`` is an assertion from a
+    check that could not have falsified it (a 429, an expired token or a wrong
+    slug would be recorded as "their CI does not tag its releases").
     """
     if not tag:
         return None, TAG_ABSENT
@@ -333,10 +381,14 @@ def resolve_commit(repo, tag, *, runner=None):
     returncode, stdout, stderr = (runner or _merge._run_gh)(
         ["api", f"repos/{_gh_slug(repo)}/commits/{tag}"])
     if returncode != 0:
-        # A gh *answer* about this ref keeps the decided reason; anything else
-        # is the outage case and must not be laundered into a fact.
-        return None, (TAG_UNRESOLVED if _is_tag_absent_answer(returncode, stderr)
-                      else GH_FAILURE)
+        # A gh *answer* about this ref keeps the decided reason; an unreadable
+        # repo and a failed call are outages and must not be laundered into a
+        # fact about the repo's tagging.
+        if _is_tag_absent_answer(returncode, stderr):
+            return None, TAG_UNRESOLVED
+        if _is_repo_unreadable_answer(returncode, stderr):
+            return None, REPO_UNREADABLE
+        return None, GH_FAILURE
     try:
         payload = json.loads(stdout)
     except (TypeError, ValueError):
@@ -383,7 +435,8 @@ def _running_images(live, deployment):
     return sorted(images)
 
 
-def _workload_evidence(deployment, pods, gh):
+def _workload_evidence(deployment, pods, gh, commits=None):
+    commits = commits or _Commits(gh)
     items = pods.items(deployment.namespace)
     if items is None:
         return WorkloadEvidence(deployment.workload, reason=KUBECTL_FAILURE)
@@ -399,10 +452,13 @@ def _workload_evidence(deployment, pods, gh):
     shas = {}
     for image in images:
         _name, tag = parse_image(image)
-        sha, reason = resolve_commit(deployment.repo, tag, runner=gh)
+        sha, reason = commits.resolve(deployment.repo, tag)
         if sha is None:
+            # Every image this workload served is carried into the record: the
+            # failing one is the reason, the others are the "is this a split?"
+            # hint, and dropping them loses it.
             return WorkloadEvidence(deployment.workload, image=image,
-                                    reason=reason)
+                                    reason=reason, images=tuple(images))
         shas[image] = sha
     distinct = set(shas.values())
     if len(distinct) > 1:
@@ -422,10 +478,10 @@ def deploy_evidence(repo, *, kubectl=None, gh=None):
         return DeployEvidence(UNMAPPED, repo, reason=NO_DEPLOYMENT)
 
     pods = _Pods(kubectl or _run_kubectl)
-    gh = gh or _merge._run_gh
+    commits = _Commits(gh or _merge._run_gh)
     workloads = []
     for deployment in deployments:
-        evidence = _workload_evidence(deployment, pods, gh)
+        evidence = _workload_evidence(deployment, pods, commits.runner, commits)
         workloads.append(evidence)
         if evidence.reason:
             return DeployEvidence(
@@ -481,6 +537,12 @@ def main(argv=None):
             raise
         print(f"tms defect deployed-sha: {exc}", file=sys.stderr)
         return 2
+    if evidence.arm == UNMAPPED:
+        # ``unmapped`` means "no K8s deployment registered", not "no such repo":
+        # a typo produces the same arm as a genuinely non-K8s app, so the known
+        # keys are echoed on stderr (never into --json's contract) to make the
+        # difference visible.
+        print("known: " + " ".join(sorted(DEPLOYMENTS)), file=sys.stderr)
     print(json.dumps(evidence.as_dict()) if args.json else evidence)
     return 0 if evidence.resolved else 1
 

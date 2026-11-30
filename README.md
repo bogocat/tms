@@ -102,16 +102,32 @@ is refused rather than resolved.
 | `unresolvable` | the image names no commit: no tag, a moving tag, or a tag the repo does not publish |
 | `split` | workloads (or replicas) served different commits — a partial rollout |
 
-An `unresolvable` row also carries a `reason` that says *which*: `tag-unresolved`
-is a decided answer (the repo does not publish the tag), while `gh-failure`
-(rate limit, rejected token, `gh` absent) means the lookup could not answer at
-all. Both leave the arm `unresolvable`, but only the second is an outage, and a
-exit status that treated them alike would report a gh outage as a healthy arm.
+An `unresolvable` row also carries a `reason` that says *which*:
+
+| reason | HTTP | fact |
+|---|---|---|
+| `tag-unresolved` | 422 | **decided**: the repo publishes no such tag (GitHub's only answer about an unknown ref) |
+| `repo-unreadable` | 404 | **outage**: the repo is absent or not visible to this token — a wrong slug, or a lost grant |
+| `gh-failure` | 127 and anything else | **outage**: rate limit, 5xx, rejected token, `gh` not installed |
+
+All three leave the arm `unresolvable`, so the CLI's exit status treats them
+alike (`1`). They are not alike to a caller: `tag-unresolved` is a fact about
+the app and may outweigh `repo-unreadable`/`gh-failure`, which are facts about
+the tooling and must never be mistaken for a healthy sweep. That distinction
+lives in `reason` and in `defect_deploy.TRANSIENT_REASONS` — the frozenset the
+verifier and the sweep alias — not in an exit code.
+
+404 is deliberately *not* read as "no such tag": GitHub returns 404 for the
+**repo** (including a valid token that lacks access to a private one), so
+folding it in would record "we stopped being able to see the repo" as a
+permanent, decided "their CI does not tag its releases".
 
 None of the absent arms means "not deployed": absence of evidence may not select
 a negative claim (ADR-003). Exit `0` = `resolved`, `1` = any other arm, `2` =
 usage error. No database is touched — `deployed_sha`/`verified_at` are the
-verifier's write, not this read's.
+verifier's write, not this read's. `unmapped` also lists the registered repos on
+stderr (never in `--json`) so a typo'd repo name does not read as "this app is
+not on K8s".
 
 ### tms defect record-merge — the merge fact (tms#168)
 

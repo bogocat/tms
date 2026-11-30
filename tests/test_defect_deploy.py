@@ -259,6 +259,48 @@ def test_a_gh_outage_is_an_outage_not_an_unpublished_tag():
     assert dd.GH_FAILURE in dd.TRANSIENT_REASONS
 
 
+def test_a_404_means_the_repo_could_not_be_read_not_that_the_tag_is_withheld():
+    """404 is GitHub's "no such repo (or not visible to this token)", not "no such ref".
+
+    Measured with the real ``gh`` against this fleet (2026-11-29): an unknown
+    ref in a repo the token can read is **always 422**; 404 is the repo being
+    absent or invisible — a wrong slug in ``DEPLOYMENTS``, or a token that lost
+    access to a private repo (a *valid but unscoped* token gets 404, not 401).
+
+    Recording that as ``tag-unresolved`` turns "we stopped being able to see
+    the repo" into a permanent, decided, non-alerting "their CI does not tag
+    its releases" — an assertion from a check that could not have falsified it.
+    """
+    kube, _ = kubectl({"home-portal": [
+        pod("home-portal-79fb84fd8b-84qqt", "home-portal", IMAGE_316)]})
+
+    ev = dd.deploy_evidence(
+        "home-portal", kubectl=kube,
+        gh=lambda argv: (1, "", "gh: Not Found (HTTP 404)"))
+
+    assert (ev.arm, ev.reason) == (dd.UNRESOLVABLE, dd.REPO_UNREADABLE)
+    assert ev.reason != dd.TAG_UNRESOLVED
+    # The one property the downstream contracts read (#171, #173): a reason in
+    # TRANSIENT_REASONS is an outage, never a per-row fact.
+    assert dd.REPO_UNREADABLE in dd.TRANSIENT_REASONS
+    assert dd.TAG_UNRESOLVED not in dd.TRANSIENT_REASONS
+
+
+def test_a_422_is_the_only_ref_absence_answer():
+    """422 (not 404) is what GitHub emits for an unknown ref in a readable repo."""
+    kube, _ = kubectl({"home-portal": [
+        pod("home-portal-79fb84fd8b-84qqt", "home-portal", IMAGE_316)]})
+
+    ev = dd.deploy_evidence(
+        "home-portal", kubectl=kube,
+        gh=lambda argv: (1, "", "gh: No commit found for SHA: v9.9.9 (HTTP 422)"))
+
+    assert (ev.arm, ev.reason) == (dd.UNRESOLVABLE, dd.TAG_UNRESOLVED)
+    assert dd._TAG_ABSENT_HTTP == ("(HTTP 422)",), (
+        "404 must not be read as a decided absence: it means the repo, not the "
+        "ref, could not be read")
+
+
 def test_a_gh_that_cannot_run_at_all_is_an_outage():
     """``_run_gh`` returns 127 for OSError/TimeoutExpired — not a tag fact."""
     kube, _ = kubectl({"home-portal": [
@@ -322,6 +364,36 @@ def test_the_two_workloads_disagreeing_is_split():
     assert (ev.arm, ev.reason) == (dd.SPLIT, dd.WORKLOADS_DISAGREE)
 
 
+def test_two_workloads_on_one_tag_ask_gh_once():
+    """palimpsest's api and web share a tag; gh quota is what causes gh-failure."""
+    kube, _ = kubectl({"palimpsest": [
+        pod("palimpsest-api-77c7c8d476-9g5wm", "palimpsest-api",
+            "10.89.97.201:30500/palimpsest-api:v1.0.13"),
+        pod("palimpsest-web-5785485958-w5wbz", "palimpsest-web",
+            "10.89.97.201:30500/palimpsest-web:v1.0.13"),
+    ]})
+    gh_run, calls = gh({"v1.0.13": SHA_316})
+
+    ev = dd.deploy_evidence("palimpsest", kubectl=kube, gh=gh_run)
+
+    assert (ev.arm, ev.deployed_sha) == (dd.RESOLVED, SHA_316)
+    assert calls == [["api", "repos/bogocat/palimpsest/commits/v1.0.13"]]
+
+
+def test_a_failing_tag_keeps_every_sibling_image_in_the_record():
+    """A workload serving two images must not lose the one that did resolve."""
+    kube, _ = kubectl({"home-portal": [
+        pod("home-portal-79fb84fd8b-84qqt", "home-portal", IMAGE_316),
+        pod("home-portal-79fb84fd8b-other", "home-portal", IMAGE_317),
+    ]})
+    gh_run, _ = gh({"v1.1.317": SHA_317})
+
+    ev = dd.deploy_evidence("home-portal", kubectl=kube, gh=gh_run)
+
+    assert (ev.arm, ev.reason) == (dd.UNRESOLVABLE, dd.TAG_UNRESOLVED)
+    assert ev.images == (IMAGE_316, IMAGE_317)
+
+
 # ── vocabulary + CLI ────────────────────────────────────────────
 
 
@@ -338,4 +410,19 @@ def test_cli_exits_zero_only_when_resolved(monkeypatch, capsys):
 
     monkeypatch.setattr(dd, "_run_kubectl", kubectl({})[0])
     assert dd.main(["deployed-sha", "distillery"]) == 1
-    assert capsys.readouterr().out.startswith("unmapped repo=distillery")
+    captured = capsys.readouterr()
+    assert captured.out.startswith("unmapped repo=distillery")
+    # "no deployment registered" must not read as "this repo does not exist":
+    # the known keys go to stderr so a typo is visible without touching --json.
+    assert "home-portal" in captured.err
+    assert "known:" in captured.err
+
+
+def test_the_known_repos_are_never_echoed_into_the_json_contract(monkeypatch, capsys):
+    monkeypatch.setattr(dd, "_run_kubectl", kubectl({})[0])
+    assert dd.main(["deployed-sha", "distillery", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "arm": "unmapped", "repo": "distillery", "deployed_sha": None,
+        "images": [], "workloads": [], "reason": "no-deployment-registered"}
+    assert "known:" in captured.err
