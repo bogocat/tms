@@ -161,6 +161,11 @@ def find_findings(rows):
 
 
 def collect(since_days=0, now=None):
+    return find_findings(ledger_rows(since_days=since_days, now=now))
+
+
+def ledger_rows(since_days=0, now=None):
+    """The successful-run rows this detector judges — the one place the read lives."""
     passes = sorted(RULES)
     placeholders = ", ".join(["%s"] * len(passes))
     params = list(passes)
@@ -177,8 +182,8 @@ def collect(since_days=0, now=None):
         # of the sort expression (silently unfiltered) and postgres rejects it.
         window = "AND started_at >= %s"
         params.append(cutoff.isoformat())
-    return find_findings(rows_as_dicts(SQL_COLUMNS, fetch(
-        SQL.format(placeholders=placeholders, window=window), tuple(params))))
+    return rows_as_dicts(SQL_COLUMNS, fetch(
+        SQL.format(placeholders=placeholders, window=window), tuple(params)))
 
 
 def sweep(repo=DEFAULT_REPO, dry_run=False, since_days=0, now=None, write=print):
@@ -191,6 +196,16 @@ def sweep(repo=DEFAULT_REPO, dry_run=False, since_days=0, now=None, write=print)
 #: naming a signal outside this set is a check this detector cannot perform, and
 #: ``check()`` says so with exit 2 rather than answering "absent".
 SIGNALS = tuple(sorted(rule.signal for rule in RULES.values()))
+
+
+class UpstreamEmpty(ValueError):
+    """The run ledger returned no rows, so nothing was observed.
+
+    An empty ledger is not "the silent success is gone": answering 1 off an empty
+    read is the absence-of-evidence-selects-the-negative-claim failure (ADR-003),
+    and under the sweep it would report a verified fix as holding when the check
+    could not see any data at all.
+    """
 
 
 def check(fingerprint, *, since_days=0, now=None):
@@ -208,7 +223,13 @@ def check(fingerprint, *, since_days=0, now=None):
         raise ValueError(
             f"{DETECTOR} emits {list(SIGNALS)}; the row asks about signal "
             f"{signal!r}, which this detector cannot answer")
-    findings = collect(since_days=since_days, now=now)
+    rows = ledger_rows(since_days=since_days, now=now)
+    if not rows:
+        raise UpstreamEmpty(
+            f"{DETECTOR}: the run ledger returned no successful rows for "
+            f"{sorted(RULES)} — nothing was observed, so 'absent' cannot be "
+            "the answer")
+    findings = find_findings(rows)
     matching = [finding for finding in findings
                 if finding.signal == signal and finding.key == key]
     for finding in matching:
@@ -231,15 +252,22 @@ def main(argv=None):
         "--check", metavar="FINGERPRINT", default=None,
         help="answer the tms#159 sweep about ONE fingerprint instead of "
              "sweeping: exit 0 = still present, 1 = absent, 2 = this check "
-             "cannot answer")
+             "cannot answer. Read-only: --repo and --dry-run are not used "
+             "with it")
     args = parser.parse_args(argv)
-    if args.check:
+    if args.check is not None:
+        # `is not None`, not truthiness: an empty fingerprint must be a usage
+        # error, never a fall-through into the filing sweep below.
+        if args.dry_run:
+            print(f"{DETECTOR}: --dry-run is meaningless with --check (a check "
+                  "writes nothing) — drop one of them", file=sys.stderr)
+            return 2
         try:
             return check(args.check, since_days=args.since_days)
         except Exception as exc:  # noqa: BLE001 — the exit-status contract
             # Exit 2, never 1: an exception is not the answer "the condition is
             # absent", and exit 1 would be read as checked-and-clear.
-            print(f"{DETECTOR}: check {args.check} failed: {exc}",
+            print(f"{DETECTOR}: check {args.check!r} failed: {exc}",
                   file=sys.stderr)
             return 2
     filed = sweep(repo=args.repo, dry_run=args.dry_run,

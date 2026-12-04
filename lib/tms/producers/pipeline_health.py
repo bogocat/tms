@@ -248,9 +248,14 @@ def _missing_distillation_findings(item_id, label, passes, run):
 
 
 def collect(near_verbatim_floor=NEAR_VERBATIM_FLOOR):
-    books = rows_as_dicts(BOOK_COLUMNS, fetch(BOOK_SQL))
-    ledger = rows_as_dicts(LEDGER_COLUMNS, fetch(LEDGER_SQL))
+    books, ledger = upstream_rows()
     return find_findings(books, ledger, near_verbatim_floor=near_verbatim_floor)
+
+
+def upstream_rows():
+    """Both source reads, unfiltered — the one place the query pair is named."""
+    return (rows_as_dicts(BOOK_COLUMNS, fetch(BOOK_SQL)),
+            rows_as_dicts(LEDGER_COLUMNS, fetch(LEDGER_SQL)))
 
 
 def sweep(repo=DEFAULT_REPO, dry_run=False, write=print,
@@ -258,6 +263,16 @@ def sweep(repo=DEFAULT_REPO, dry_run=False, write=print,
     """Read the pipeline health view + ledger and file every finding."""
     findings = collect(near_verbatim_floor=near_verbatim_floor)
     return file_findings(DETECTOR, repo, findings, dry_run=dry_run, write=write)
+
+
+class UpstreamEmpty(ValueError):
+    """The source view returned no rows, so nothing was observed.
+
+    "No books" is not "the finding is gone": answering 0/1 off an empty read is
+    the absence-of-evidence-selects-the-negative-claim failure (ADR-003), and
+    under the sweep it would report a verified fix as holding when the check
+    could not see any data at all.
+    """
 
 
 def check(fingerprint, *, near_verbatim_floor=NEAR_VERBATIM_FLOOR):
@@ -272,7 +287,8 @@ def check(fingerprint, *, near_verbatim_floor=NEAR_VERBATIM_FLOOR):
     The signal must be one this detector emits. A row naming any other signal is
     a check this detector cannot perform, so it raises instead of answering
     "absent": the sweep turns that into ``unregistered``/``broken`` rather than a
-    healthy clear it has no evidence for.
+    healthy clear it has no evidence for. An empty view is the same refusal for a
+    different reason — see :class:`UpstreamEmpty`.
     """
     _named, signal, key = contract.split_fingerprint(fingerprint,
                                                     detector_id=DETECTOR)
@@ -280,7 +296,12 @@ def check(fingerprint, *, near_verbatim_floor=NEAR_VERBATIM_FLOOR):
         raise ValueError(
             f"{DETECTOR} emits {sorted(SIGNALS)}; the row asks about "
             f"signal {signal!r}, which this detector cannot answer")
-    findings = collect(near_verbatim_floor=near_verbatim_floor)
+    books, ledger = upstream_rows()
+    if not books:
+        raise UpstreamEmpty(
+            f"{DETECTOR}: bogocat.v_pipeline_health_book returned no rows — "
+            "nothing was observed, so 'absent' cannot be the answer")
+    findings = find_findings(books, ledger, near_verbatim_floor=near_verbatim_floor)
     matching = [finding for finding in findings
                 if finding.signal == signal and finding.key == key]
     for finding in matching:
@@ -300,15 +321,22 @@ def main(argv=None):
         "--check", metavar="FINGERPRINT", default=None,
         help="answer the tms#159 sweep about ONE fingerprint instead of "
              "sweeping: exit 0 = still present, 1 = absent, 2 = this check "
-             "cannot answer")
+             "cannot answer. Read-only: --repo and --dry-run are not used "
+             "with it")
     args = parser.parse_args(argv)
-    if args.check:
+    if args.check is not None:
+        # `is not None`, not truthiness: an empty fingerprint must be a usage
+        # error, never a fall-through into the filing sweep below.
+        if args.dry_run:
+            print(f"{DETECTOR}: --dry-run is meaningless with --check (a check "
+                  "writes nothing) — drop one of them", file=sys.stderr)
+            return 2
         try:
             return check(args.check)
         except Exception as exc:  # noqa: BLE001 — the exit-status contract
             # Exit 2, never 1: an exception is not the answer "the condition is
             # absent", and exit 1 would be read as checked-and-clear.
-            print(f"{DETECTOR}: check {args.check} failed: {exc}",
+            print(f"{DETECTOR}: check {args.check!r} failed: {exc}",
                   file=sys.stderr)
             return 2
     filed = sweep(repo=args.repo, dry_run=args.dry_run)
