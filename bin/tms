@@ -24,6 +24,8 @@
 #                            set deployed_sha + verified_at when the fix runs (tms#158)
 #   tms defect overdue [--window-days N] [--dry-run] [--json]
 #                            file a follow-up when a merged fix never deploys (tms#158)
+#   tms defect sweep [--dry-run] [--json]
+#                            re-run the detectors of verified defects (tms#159)
 #   tms events scan-reviews   list open PRs lacking reviewer verdict (#57) + capture verdicts (#71)
 #   tms events capture-verdicts  capture REVIEW-VERDICT markers into reviewer_runs (#71)
 #   tms wraps scan-wraps     scan terminal transitions, dispatch objective wraps (#82)
@@ -1549,6 +1551,15 @@ case "${1:-}" in
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
                     python3 -m tms.defect_overdue "$@"
                 ;;
+            sweep)
+                # tms#159: re-runs each verified defect's declared detector and
+                # stamps regressed_at when the check fires again. Prints
+                # checked / skipped-no-detector / broken on every run, because a
+                # silent sweep and a clean sweep look identical.
+                shift
+                PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
+                    python3 -m tms.defect_sweep "$@"
+                ;;
             *)
                 PYTHONPATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" \
                     python3 -m tms.defects "$@"
@@ -1767,7 +1778,7 @@ EOF
         if is_known_repo "$1"; then
             issue_browser "$1"
         else
-            echo "Usage: tms [ls|kill <name>|rename <name>|stale|clean|compact|issues [repo|--all|--force]|issues --clear-cache|new|import|defect --repo <r> --class <c> --fingerprint <f> --description <d>|defect record-merge [<id>|--pending] [--dry-run] [--json]|defect deployed-sha <repo> [--json]|defect verify [<id>|--pending] [--dry-run] [--json]|defect overdue [--window-days N] [--dry-run] [--json]|<repo>]"
+            echo "Usage: tms [ls|kill <name>|rename <name>|stale|clean|compact|issues [repo|--all|--force]|issues --clear-cache|new|import|defect --repo <r> --class <c> --fingerprint <f> --description <d>|defect record-merge [<id>|--pending] [--dry-run] [--json]|defect deployed-sha <repo> [--json]|defect verify [<id>|--pending] [--dry-run] [--json]|defect overdue [--window-days N] [--dry-run] [--json]|defect sweep [--dry-run] [--json]|<repo>]"
             echo "       tms --all | --raw | --view <mode> | --force"
             exit 1
         fi
