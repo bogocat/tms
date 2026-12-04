@@ -68,6 +68,7 @@ The one write, and the write it is not
      WHERE defect_id = %s
        AND detector IS NOT NULL
        AND verified_at IS NOT NULL
+       AND verified_at = %s          -- the value this run read
        AND merged_at IS NOT NULL
        AND regressed_at IS NULL
     RETURNING defect_id
@@ -76,6 +77,13 @@ Guarded on every fact the write depends on, so no 008 CHECK can fire from this
 writer, and two concurrent sweeps cannot double-count one regression — the
 second one's guarded UPDATE returns no row and the record says so
 (``written=False``) instead of claiming a stamp it did not make.
+
+The ``verified_at = %s`` guard is not belt-and-braces: without it the statement
+would only prove that *some* verification exists. A re-fix verified between the
+candidate read and the write would leave the stale candidate able to stamp a
+regression over a fresher fact. Pinning the value that was read makes the write
+conditional on the row being the one this sweep decided about, which is what
+"guarded on the facts the write depends on" has to mean to be true.
 
 Deliberately **not** ``defects.record_defect()``: that is *intake*'s contract,
 and its verified-row arm bumps ``recurrence_count`` as well (a fresh sighting of
@@ -93,6 +101,21 @@ keyed on **the detector id only**, so the second night's filing is a
 ``recurred`` on the same row rather than a duplicate. ``defect_class='logic'``:
 this is a broken check contract in the repo that owns the detector
 (``Detector.owner_repo``), not an observed silent success in an app.
+
+**One broken detector is one sighting per run.** N verified defects normally
+share a detector (pipeline-health owns 94 rows), and each candidate is still
+*invoked* — a broken result for one row may not be reused to claim another row
+was checked. But the detector is one broken tool, so the filing is memoised by
+detector id within the run: three broken candidates produce one
+``inserted``/``recurred``, not ``recurrence_count = 3``. Night over night that
+reads as what it is — the check is *still* broken — because intake bumps the row
+once per run.
+
+The filed description is written at first sight and never rewritten (intake's
+rule: the row records what was found, and when). ``last_seen_at`` is what
+carries freshness, so a detector that failed differently three nights running
+keeps its original wording and a current sighting stamp — read ``last_seen_at``
+for "still broken", not the description text.
 
 Exit status
 -----------
@@ -153,7 +176,7 @@ BROKEN_CLASS = "logic"
 #: table while still being evidence rather than "it broke".
 _STDERR_LIMIT = 500
 
-_CANDIDATE_COLUMNS = "defect_id, repo, fingerprint, detector"
+_CANDIDATE_COLUMNS = "defect_id, repo, fingerprint, detector, verified_at"
 
 _SELECT_CANDIDATES_SQL = f"""
     SELECT {_CANDIDATE_COLUMNS}
@@ -185,6 +208,7 @@ _WRITE_SQL = """
      WHERE defect_id = %s
        AND detector IS NOT NULL
        AND verified_at IS NOT NULL
+       AND verified_at = %s
        AND merged_at IS NOT NULL
        AND regressed_at IS NULL
     RETURNING defect_id
@@ -290,11 +314,13 @@ class SweepRun:
 
     @property
     def incomplete(self):
-        """Why this run is not a clean sweep (exit 1)."""
-        return (sum(1 for record in self.records if record.incomplete)
-                + sum(1 for record in self.records
-                      if record.arm == BROKEN and not record.dry_run
-                      and not record.filed))
+        """Candidates this run could not settle — one count per candidate.
+
+        A broken check whose filing *also* failed is one incomplete reason, not
+        two: the arm already fails the run, and ``file_outcome`` carries the
+        filing failure. Counting both would make one bad night look like two.
+        """
+        return sum(1 for record in self.records if record.arm in INCOMPLETE)
 
     def summary(self):
         """The one line the cron log and the operator both read.
@@ -388,11 +414,16 @@ def _count(sql):
     return int(rows[0][0]) if rows else 0
 
 
-def _stamp_regression(defect_id, regressed_at):
-    """Write the two regression columns. True only if this call's UPDATE hit."""
+def _stamp_regression(defect_id, regressed_at, verified_at):
+    """Write the two regression columns. True only if this call's UPDATE hit.
+
+    Guarded on the ``verified_at`` this run read, so a row re-verified between
+    the candidate read and this write cannot be stamped regressed by a stale
+    decision.
+    """
     with _review_eval._get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(_WRITE_SQL, (regressed_at, defect_id))
+            cur.execute(_WRITE_SQL, (regressed_at, defect_id, verified_at))
             row = cur.fetchone()
         conn.commit()
     return row is not None
@@ -401,8 +432,10 @@ def _stamp_regression(defect_id, regressed_at):
 # ── the decision for one row ────────────────────────────────────
 
 
-def _record_for_row(row, *, registry, runner, dry_run, now, record=None):
-    defect_id, repo, fingerprint, detector_id = row
+def _record_for_row(row, *, registry, runner, dry_run, now, record=None,
+                    filings=None):
+    defect_id, repo, fingerprint, detector_id, verified_at = row
+    filings = {} if filings is None else filings
 
     detector = _detectors.resolve(detector_id, registry=registry)
     if detector is None:
@@ -430,14 +463,14 @@ def _record_for_row(row, *, registry, runner, dry_run, now, record=None):
 
     if result.broken:
         return _broken_record(detector, result, defect_id, repo, fingerprint,
-                              dry_run=dry_run, record=record)
+                              dry_run=dry_run, record=record, filings=filings)
 
     # The detector fired: the verified fix is not holding.
     if dry_run:
         return SweepRecord(REGRESSED, defect_id, repo, fingerprint, detector_id,
                            result=result.result, dry_run=True)
     regressed_at = _iso(now)
-    if not _stamp_regression(defect_id, regressed_at):
+    if not _stamp_regression(defect_id, regressed_at, verified_at):
         # Lost the guard: the row moved (another sweep stamped it, or a re-fix
         # was verified between the read and the write). The detector still fired
         # — that is the arm — but this call wrote nothing, and says so.
@@ -448,22 +481,32 @@ def _record_for_row(row, *, registry, runner, dry_run, now, record=None):
 
 
 def _broken_record(detector, result, defect_id, repo, fingerprint, *, dry_run,
-                   record):
+                   record, filings):
+    """One broken candidate. The *filing* is memoised per detector id per run.
+
+    Every candidate is still invoked and gets its own broken arm — one row's
+    broken result may not be reused to claim another row was checked. But the
+    detector is one broken tool, so it is sighted once: three broken candidates
+    in a run must not read as ``recurrence_count = 3``.
+    """
     if dry_run:
         return SweepRecord(BROKEN, defect_id, repo, fingerprint, detector.id,
                            result=result.result, reason=result.reason,
                            dry_run=True)
-    try:
-        filed = file_broken_detector(detector, result, record=record)
-    except Exception as exc:  # noqa: BLE001 — reported, then re-raised as an arm
-        return SweepRecord(BROKEN, defect_id, repo, fingerprint, detector.id,
-                           result=result.result, reason=result.reason,
-                           file_outcome=f"failed: {exc}")
-    outcome = getattr(filed, "outcome", "")
+    cached = filings.get(detector.id)
+    if cached is None:
+        try:
+            filed = file_broken_detector(detector, result, record=record)
+        except Exception as exc:  # noqa: BLE001 — an arm, not a crash
+            cached = (False, f"failed: {exc}")
+        else:
+            outcome = getattr(filed, "outcome", "") or "filed"
+            cached = (True, RECURRED if outcome == RECURRED else outcome)
+        filings[detector.id] = cached
+    filed_ok, outcome = cached
     return SweepRecord(BROKEN, defect_id, repo, fingerprint, detector.id,
-                       result=result.result, reason=result.reason, filed=True,
-                       file_outcome=(RECURRED if outcome == RECURRED
-                                     else outcome or "filed"))
+                       result=result.result, reason=result.reason,
+                       filed=filed_ok, file_outcome=outcome)
 
 
 # ── the sweep ───────────────────────────────────────────────────
@@ -478,9 +521,13 @@ def sweep(*, registry=None, runner=None, dry_run=False, now=None, record=None):
     skipped_no_detector = _count(_COUNT_NO_DETECTOR_SQL)
     skipped_unverified = _count(_COUNT_UNVERIFIED_SQL)
 
+    # One broken detector is one sighting *per run*: the memo lives here so it
+    # cannot leak across runs (a nightly recurrence per run is the honest
+    # signal), while staying per-run so three candidates file once.
+    filings = {}
     records = tuple(
         _record_for_row(row, registry=registry, runner=runner, dry_run=dry_run,
-                        now=now, record=record)
+                        now=now, record=record, filings=filings)
         for row in rows)
     return SweepRun(records,
                     skipped_no_detector=skipped_no_detector,

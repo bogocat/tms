@@ -147,8 +147,9 @@ def test_a_losing_guard_is_reported_as_a_write_this_call_did_not_make(test_db):
     # A sweep that read the row before the stamp landed still holds a stale
     # candidate; re-running its decision must not claim a second write.
     stale = ds._record_for_row(
-        ("d1", "distillery", FP, DETECTOR), registry=_registry(DETECTOR),
-        runner=_runner(0), dry_run=False, now=ds._now())
+        ("d1", "distillery", FP, DETECTOR, VERIFIED),
+        registry=_registry(DETECTOR), runner=_runner(0), dry_run=False,
+        now=ds._now())
     assert stale.arm == ds.REGRESSED
     assert stale.written is False
     assert stale.reason == "update-guarded"
@@ -365,3 +366,81 @@ def test_bin_tms_routes_the_sweep_verb():
     assert "python3 -m tms.defect_sweep" in text
     assert "sweep)" in text
     assert "tms defect sweep" in text, "the verb is not in the usage text"
+
+
+# ── review round 1: one broken detector is one sighting per run ──
+#
+# Three verified defects sharing a detector is the normal case (pipeline-health
+# owns 94 rows). Each candidate must still be *invoked* — a broken result for one
+# row may not be reused to claim another row was checked — but the detector is
+# one broken tool, so it earns ONE filing per run. Filing it three times would
+# read as three recurrences of a defect that was sighted once.
+
+
+def test_three_candidates_with_one_broken_detector_file_one_defect(test_db):
+    _insert(test_db, "d1", fingerprint=FP)
+    _insert(test_db, "d2", fingerprint=FP2)
+    _insert(test_db, "d3", fingerprint=FP3.replace("distillery-silent-success",
+                                                   DETECTOR))
+    calls = []
+
+    def runner(argv, timeout, env):
+        calls.append(argv)
+        return 5, "", "panic: the check exploded\n"
+
+    run = ds.sweep(registry=_registry(DETECTOR), runner=runner)
+
+    # Every candidate was invoked and got its own broken arm ...
+    assert [record.arm for record in run.records] == [ds.BROKEN] * 3
+    assert len(calls) == 3, "a broken result for one row may not cover another"
+    # ... but the detector is one broken tool: one sighting, not three.
+    filed = [row for row in _defect_rows(test_db) if row[0] == "tms"]
+    assert len(filed) == 1, filed
+    cur = test_db().cursor()
+    cur.execute("SELECT recurrence_count FROM escaped_defects WHERE repo = 'tms'")
+    assert cur.fetchone() == (1,), "one run must not read as three recurrences"
+
+
+def test_a_second_run_of_the_same_broken_detector_recurs_once(test_db):
+    _insert(test_db, "d1", fingerprint=FP)
+    _insert(test_db, "d2", fingerprint=FP2)
+
+    ds.sweep(registry=_registry(DETECTOR), runner=_runner(5))
+    ds.sweep(registry=_registry(DETECTOR), runner=_runner(5))
+
+    cur = test_db().cursor()
+    cur.execute("SELECT count(*), max(recurrence_count) FROM escaped_defects "
+                "WHERE repo = 'tms'")
+    assert cur.fetchone() == (1, 2), "one detector, two nights, one row"
+
+
+def test_a_failed_filing_is_counted_once_and_exits_one(test_db, monkeypatch):
+    _insert(test_db, "d1", fingerprint=FP)
+
+    def boom(**kwargs):
+        raise RuntimeError("the register is unreachable")
+
+    monkeypatch.setattr(ds, "record_defect", boom)
+    run = ds.sweep(registry=_registry(DETECTOR), runner=_runner(6))
+
+    assert run.records[0].arm == ds.BROKEN
+    assert run.records[0].filed is False
+    assert "unreachable" in run.records[0].file_outcome
+    # One broken candidate = one incomplete reason, not two (arm + failed filing).
+    assert run.incomplete == 1
+
+
+def test_the_guarded_write_pins_the_verified_at_that_was_read(test_db):
+    """The WHERE clause carries the row's verified_at, not just 'IS NOT NULL'.
+
+    Without it, a re-fix verified between the candidate read and the write would
+    still be stamped regressed by the stale candidate.
+    """
+    _insert(test_db, "d1")
+
+    assert ds._stamp_regression("d1", "2026-12-01T00:00:00+00:00",
+                                "2026-11-20T06:00:00+00:00") is True
+    # A stale candidate (an older verified_at) loses the guard.
+    assert ds._stamp_regression("d1", "2026-12-02T00:00:00+00:00",
+                                "2026-11-01T00:00:00+00:00") is False
+    assert _facts(test_db, "d1")["regression_count"] == 1

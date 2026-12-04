@@ -593,3 +593,73 @@ def test_preflight_rejects_colliding_pre_cutover_rows():
     finally:
         _psql(service, "-c", f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)',
               check=False)
+
+
+# ── 012: every writer of regressed_at is named (tms#159) ─────────
+
+
+MIGRATION_012 = MIGRATIONS / "012-defect-regression-writers.sql"
+
+
+def test_012_exists_and_names_both_detection_writers():
+    """010's comment named intake; since #159 there is a second writer."""
+    assert MIGRATION_012.is_file(), f"missing {MIGRATION_012.name}"
+    text = MIGRATION_012.read_text()
+
+    assert "#157" in text and "intake" in text.lower()
+    assert "#159" in text and "sweep" in text.lower()
+
+
+def test_012_is_comment_only_and_re_runnable():
+    """It supersedes a comment; it may not move a column, row, index or grant."""
+    text = MIGRATION_012.read_text()
+    body = "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("--"))
+
+    assert "COMMENT ON COLUMN tms_review.escaped_defects.regressed_at" in body
+    for forbidden in ("ALTER TABLE", "CREATE ", "DROP ", "INSERT INTO",
+                      "UPDATE ", "DELETE FROM", "GRANT ", "REVOKE "):
+        assert forbidden not in body, (
+            f"012 must be comment-only, found {forbidden!r}")
+
+    # Re-runnable: COMMENT ON replaces, so the statement is idempotent without
+    # an IF NOT EXISTS dance (which COMMENT ON does not support).
+    assert body.count("COMMENT ON") == 1
+    assert "BEGIN;" in body and "COMMIT;" in body
+
+
+def test_012_does_not_restate_the_regression_count_contract():
+    """010's regression_count comment stays the record; 012 only adds a writer."""
+    text = MIGRATION_012.read_text()
+    assert "COMMENT ON COLUMN tms_review.escaped_defects.regression_count" \
+        not in text
+
+
+@_needs_db()
+def test_012_applies_twice_on_postgres_and_rewrites_the_comment(scratch_db):
+    """A comment migration still has to be valid SQL — and re-runnable."""
+    service = os.environ[SERVICE_ENV]
+    query = """
+        SELECT col_description('tms_review.escaped_defects'::regclass,
+                               (SELECT attnum
+                                  FROM pg_attribute
+                                 WHERE attrelid =
+                                       'tms_review.escaped_defects'::regclass
+                                   AND attname = '{column}'))
+    """
+    before = {column: _rows(service, scratch_db,
+                            query.format(column=column))[0][0]
+              for column in ("regressed_at", "regression_count")}
+
+    _psql(service, "-f", str(MIGRATION_012), dbname=scratch_db)
+    _psql(service, "-f", str(MIGRATION_012), dbname=scratch_db)
+
+    after = {column: _rows(service, scratch_db,
+                           query.format(column=column))[0][0]
+             for column in ("regressed_at", "regression_count")}
+
+    assert "TWO detection writers" in after["regressed_at"]
+    assert "#157" in after["regressed_at"]
+    assert "#159" in after["regressed_at"]
+    # 010/008's regression_count contract is untouched by this migration.
+    assert after["regression_count"] == before["regression_count"]
