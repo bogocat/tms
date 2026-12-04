@@ -13,8 +13,11 @@ recurred?" is a query instead of a memory.
   `schema/migrations/010-defect-regression-count-semantics.sql` (intake, at
   detection — the re-fix writer must not touch it).
 - Intake (this document): `lib/tms/defects.py`.
-- Verification against a deployed fix (#158) and the nightly detector sweep
-  (#159) are **not** part of intake.
+- A verification must carry the sha that proves it:
+  `schema/migrations/011-verification-requires-deployed-sha.sql`.
+- Verification against a deployed fix: `lib/tms/defect_deploy.py` (evidence)
+  and `lib/tms/defect_verify.py` (the write). The nightly detector sweep (#159)
+  is **not** part of intake.
 
 ## `record_defect()`
 
@@ -239,6 +242,138 @@ resolved repo=home-portal deployed_sha=ccb83dd5… image=10.89.97.201:30500/home
 $ tms defect deployed-sha palimpsest
 unresolvable repo=palimpsest image=…/palimpsest-api:v1.0.13 reason=tag-unresolved
 ```
+
+## Verification — `verified_at` means observed running (tms#158)
+
+A merge is not a deploy. `verified_at` is only set when the commit **actually
+serving traffic** carries the merged fix, and the row records which commit that
+was (`deployed_sha`). Migration 011 makes the pair indivisible:
+`verified_at IS NOT NULL ⇒ deployed_sha IS NOT NULL`.
+
+Two modules, one fact each:
+
+- `lib/tms/defect_deploy.py` — the evidence. Reads the **running pod's** image
+  (`kubectl get pods -n <ns> -o json`), never `deployment.yaml` or
+  `kustomization.yaml`: `images[].newTag` overrides the deployment tag for every
+  kustomized app, and a manifest is intent while a pod is fact. The fleet does
+  not serve sha tags, so the pod's tag is resolved to the commit it was built
+  from (`gh api repos/<slug>/commits/<tag>` — CI tags the commit it checks out
+  and builds the same checkout). `:latest` is refused, not resolved.
+- `lib/tms/defect_verify.py` — the write. Re-reads the merge commit from the
+  fix PR's merge event (#168's boundary, because the row stores `merged_at` but
+  not the commit), then asks the compare API whether the running commit
+  contains it.
+
+```sql
+UPDATE tms_review.escaped_defects
+   SET deployed_sha = %s, verified_at = %s
+ WHERE defect_id = %s
+   AND verified_at IS NULL   -- never rewrite a stamp
+   AND merged_at IS NOT NULL -- 008: a verification needs a merge
+   AND detector IS NOT NULL  -- 008: and a re-runnable check
+RETURNING defect_id
+```
+
+Containment, not equality (`ahead`/`identical`): after the fix merges, later
+commits may deploy, and the fix is still running — demanding equality would
+un-verify a fix on every subsequent deploy. `behind` is the only status that
+proves the deploy did not happen; `diverged` (a rebase, squash or cherry-pick of
+the same change) is `containment-unproven` with `reason=diverged` and escalates
+nothing.
+
+| arm | fact | write |
+|---|---|---|
+| `verified` | running commit contains the merge commit | `deployed_sha` + `verified_at` |
+| `already-verified` | the row already holds a verification | none — no reads |
+| `not-deployed` | running commit provably predates the merge (compare `behind`) | none — stays `fixed` |
+| `no-merge` | `merged_at IS NULL` | none — #168's writer owns the row |
+| `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none — no reads |
+| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down, no running pod, split replicas, container absent) | none |
+| `merge-unresolved` | the merge event cannot be re-read (gh failure, closed-unmerged, `merged_at` with no `fix_pr`) | none |
+| `containment-unproven` | the compare API decided neither way — including `diverged`, which proves non-ancestry but not non-deployment — or the compare call failed | none |
+
+```bash
+tms defect deployed-sha <repo> [--json]                 # evidence, read-only
+psql service=bogocat_ro -c "SELECT repo, status, deployed_sha FROM tms_review.defects_v"
+tms defect verify <defect-id> [--dry-run] [--json]
+tms defect verify --pending [--dry-run] [--json]
+```
+
+Only `not-deployed` is a positive statement that the deploy has not happened;
+the bounded wait and the follow-up issue built on it are #158's third part.
+`deploy-unobservable` is the ADR-003 case — an unreadable cluster may not be
+reported as a failed deploy. Status is never written: `verified` appears in
+`defects_v` because `verified_at` moved, and `regressed_at` still wins.
+
+Exit `0` means every visited row got a *decided* arm — not that anything was
+verified: a register whose only merged row carries no detector prints
+`no-detector` and exits `0` forever, and the counts line says so. Exit `1` is an
+undecided arm **or** a read that proved nothing and can change on a later read —
+`kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`,
+`workloads-disagree` (`UNDECIDED_REASONS` in `lib/tms/defect_verify.py`) —
+because an outage or a rollout in flight must not be success-shaped: a
+`--pending` sweep run mid-rollout reports a failure, not a healthy sweep. A
+permanent fact about an app (`no-deployment-registered`, `moving-tag`,
+`tag-unresolved`) is decided and stays `0`, as does `container-absent` — pods
+are up but none runs the registered container, so the *registry entry* is wrong
+rather than a rollout being in flight, and no later read changes that.
+
+Applied by: `psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql`.
+Re-runnable: the constraint is added inside a `pg_constraint` guard and the
+comments replace themselves. The migration is **not applied to the live table**
+by #158.
+
+## The bounded wait — a fix that never arrives is a defect (tms#158)
+
+`lib/tms/defect_overdue.py` sweeps every merged-but-unverified row with a
+detector and, past a documented window (**7 days**, `--window-days`), files a
+follow-up in the **app's own repo** when the running commit provably predates
+the merge (compare `behind`; `diverged` is unproven, not an absence). The window
+is a week because the legitimate path is ~3 minutes (push → Image Updater →
+rollout) and a stalled updater or a failed `Build-and-Push` should still be
+caught inside a sprint.
+
+| arm | fact | action |
+|---|---|---|
+| `within-window` | merged less than N days ago | none — no cluster read at all |
+| `not-deployed` | past the window, running commit provably predates the merge | files (or `already-filed` / `would-file` / `dedupe-unchecked`) |
+| `deploy-unobservable` | past the window, the cluster proved nothing | none — an unreadable deployment is not a failed one, though an outage or a rollout in flight (`kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`, `workloads-disagree`) exits 1 |
+| `deploy-observed` | what runs *does* contain the merge, but the row is unstamped | none — the verifier's write converges it, not this sweep; reported so a stalled verifier cannot hide here |
+| `merge-unresolved` / `containment-unproven` | undecided (includes `diverged`) | none — exit 1 |
+
+The follow-up names the app, the expected (merged) commit and the running one,
+and carries the defect id in its title and body. That id **is** the dedupe key:
+the sweep writes no database column at all (AC4: only
+`deployed_sha`/`verified_at` may move, and those belong to the verifier), so a
+second run finds its own issue by listing the app repo's issues and files
+nothing. The id is matched in the title **or the body**: the generated title
+carries a `merged 8d ago` age, so an operator tidying it (the obvious edit) would
+otherwise silently re-arm escalation and earn a duplicate issue per sweep.
+
+The dedupe read has **three** outcomes — found, proven absent, and **could not
+check** (a gh failure, an unparseable list, or a scan that came back as its full
+1000-issue page). "Could not check" is `action=dedupe-unchecked`, exit `1`, and
+**nothing is filed**: a sweep that read an outage as "no existing issue" would
+duplicate every overdue row while reporting success. A created issue whose gh
+output has no numeric tail is still `filed` (URL recorded, no number) — calling
+it a failure would duplicate it on the next run.
+
+`--state all` is deliberate, and it is the final-close contract: closing a
+follow-up ends escalation for that row; reopening it (or filing by hand)
+resumes it. The sweep never reopens, comments or re-notifies — that would be a
+notification subsystem, which #158 rules out.
+
+```bash
+tms defect overdue [--window-days N] [--dry-run] [--json]
+```
+
+Exit `0` = every visited row decided, `1` = an undecided arm, a failed filing, an
+unchecked dedupe, or a read that proved nothing and can change on a later read
+(`kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`,
+`workloads-disagree` — silence from the filer or the cluster must not read as
+"nothing was overdue"), `2` = usage/validation/DB error. `--json` carries
+`failures` and `undecided` as well as the per-arm/per-action counts, so a cron
+consumer does not have to re-derive the exit status from per-record reasons.
 
 ## Adding a producer
 

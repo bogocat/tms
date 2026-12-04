@@ -231,13 +231,14 @@ def test_cli_reports_a_regression(test_db, capsys):
                defect_id, repo, introducing_pr, introducing_commit,
                defect_class, severity, discovered_at, discovery_source,
                description, fingerprint, detector, last_seen_at,
-               merged_at, verified_at)
+               merged_at, verified_at, deployed_sha)
            VALUES ('11111111-1111-1111-1111-111111111111', 'home-portal',
                    NULL, NULL, 'silent-failure', 'ungraded',
                    '2026-11-01T00:00:00+00:00', 'detector', 'first sight', ?,
                    'pipeline-health', '2026-11-01T00:00:00+00:00',
                    '2026-11-10T00:00:00+00:00',
-                   '2026-11-11T00:00:00+00:00')""",
+                   '2026-11-11T00:00:00+00:00',
+                   '0000000000000000000000000000000000000000')""",
         (FP,),
     )
     test_db().commit()

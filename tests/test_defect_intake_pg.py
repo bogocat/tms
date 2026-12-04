@@ -3,7 +3,7 @@
 The sqlite shim in ``conftest.py`` proves the *logic*; it cannot prove that the
 partial-index conflict target, ``EXCLUDED``, ``COALESCE`` and the ``RETURNING``
 predicates behave the same on postgres. This module runs the contract end to end
-against a throwaway database with migrations 001→010 applied, through the real
+against a throwaway database with migrations 001→011 applied, through the real
 ``psycopg2`` path (``TMS_DB_CONF`` points ``review_eval._get_conn()`` at it).
 
 That closes a review finding on the first draft of this PR, whose module
@@ -41,7 +41,7 @@ def _apply_migrations(service, db):
 
 @pytest.fixture()
 def intake_db(tmp_path, monkeypatch):
-    """A throwaway database at 001→010, wired into intake's connection path."""
+    """A throwaway database at 001→011, wired into intake's connection path."""
     service = os.environ.get(SERVICE_ENV)
     if not service:
         pytest.skip(f"set {SERVICE_ENV} to run the real-postgres intake contract")
@@ -91,11 +91,17 @@ def _defect(**overrides):
 
 
 def _mark_verified(service, db):
-    """The #158 write path, simulated by SQL: merged, then verified."""
+    """The #158 write path, simulated by SQL: merged, then verified.
+
+    The sha is not decoration: migration 011 refuses a ``verified_at`` without
+    a ``deployed_sha``, so a fixture that set only the stamp is no longer a
+    legal register row.
+    """
     _psql(service, "-c", """
         UPDATE tms_review.escaped_defects
            SET merged_at = NOW() - interval '2 days',
-               verified_at = NOW() - interval '1 day'
+               verified_at = NOW() - interval '1 day',
+               deployed_sha = 'ccb83dd54e662eed4a2c26f8b6f12d1dd72de91f'
          WHERE fingerprint = 'pipeline-health:junction-drift:152'
     """, dbname=db)
 

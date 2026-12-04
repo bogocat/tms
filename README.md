@@ -74,6 +74,8 @@ tms events           fleet dispatch metrics (issue #53)
 tms defect           file a defect into the register (tms#157)
 tms defect record-merge  record merged_at from a fix PR's merge event (tms#168)
 tms defect deployed-sha  which commit the running pod serves, read-only (tms#158)
+tms defect verify       set deployed_sha + verified_at when the fix is running (tms#158)
+tms defect overdue      file a follow-up when a merged fix never deploys (tms#158)
 ```
 
 ### tms defect deployed-sha — the deploy fact (tms#158)
@@ -128,6 +130,87 @@ usage error. No database is touched — `deployed_sha`/`verified_at` are the
 verifier's write, not this read's. `unmapped` also lists the registered repos on
 stderr (never in `--json`) so a typo'd repo name does not read as "this app is
 not on K8s".
+
+### tms defect verify — the fix observed running (tms#158)
+
+```
+tms defect verify <defect-id> [--dry-run] [--json]
+tms defect verify --pending [--dry-run] [--json]
+```
+
+`merged_at` proves a fix merged; `verified_at` now means **observed running**,
+and this is the only writer of `verified_at`/`deployed_sha`. It reads the merge
+commit from the fix PR's merge event (`#168`'s boundary, re-read — the row does
+not store the commit), then asks whether the commit actually serving traffic
+**contains** it: `ahead`/`identical` verifies, `behind` is the one status that
+proves the deploy has not happened, and `diverged` is unproven (non-ancestry is
+not non-deployment). Containment, not equality — a later unrelated deploy still
+runs the fix.
+
+| arm | fact | write |
+|---|---|---|
+| `verified` | the running commit contains the merge commit | sets `deployed_sha` + `verified_at` |
+| `already-verified` | the row already holds a verification | none (no reads) |
+| `not-deployed` | the running commit provably predates the merge (`behind`) | none — stays `fixed` |
+| `no-merge` | `merged_at IS NULL` | none — the merge writer owns the row |
+| `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none (no reads) |
+| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down, no running pod, split replicas, container absent) | none |
+| `merge-unresolved` | the PR's merge event cannot be re-read | none |
+| `containment-unproven` | the compare API decided neither way (`diverged` included) or the compare call failed | none |
+
+`deployed_sha` and `verified_at` are written together, and migration 011 makes
+that a schema constraint (`verified_at IS NOT NULL ⇒ deployed_sha IS NOT NULL`):
+a verification without the sha that proves it is an unsupported assertion. Exit
+`0` = every visited row got a decided arm (not "something was verified" — a
+row with no detector is decided forever); `1` = an undecided arm
+(`merge-unresolved`/`containment-unproven`/`compare-unproven`) **or** a read
+that proved nothing and can change on a later read (`kubectl-failure`,
+`gh-failure`, `repo-unreadable`, `no-running-pod`, `workloads-disagree`),
+because an outage or a rollout in flight must not be success-shaped; `2` =
+usage/validation/DB error. A permanent fact about an app
+(`no-deployment-registered`, `moving-tag`, `tag-unresolved`, `container-absent`
+— pods up but not running the registered container, so the registry entry is
+wrong, not a rollout) stays `0`. Status stays derived: a verified row reads
+`verified` in `defects_v` because `verified_at` moved.
+
+### tms defect overdue — the bounded wait (tms#158)
+
+```
+tms defect overdue [--window-days N] [--dry-run] [--json]
+```
+
+A fix may sit merged-but-unverified for **7 days** (`--window-days`): the
+legitimate path is ~3 minutes, but a window is what separates "Image Updater is
+slow" from "the deploy did not happen". Past the window, and only when the
+running commit **provably predates** the merge (`behind` — `diverged` proves
+non-ancestry only and escalates nothing), it files one issue in the app's repo
+naming the app, the expected commit and the running one.
+
+| arm | fact | action |
+|---|---|---|
+| `within-window` | merged less than N days ago | none — no cluster read |
+| `not-deployed` | running commit provably predates the merge | files / `already-filed` / `would-file` / `dedupe-unchecked` |
+| `deploy-unobservable` | the cluster proved nothing | none — unreadable is not failed (an outage or a rollout in flight — `kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`, `workloads-disagree` — exits 1; a permanent absence does not) |
+| `deploy-observed` | the fix *is* running, the row is unstamped | none — the verifier's write converges it, not this sweep |
+
+No database column is written: the defect id in the follow-up's title is the
+dedupe key, so a second run finds its own issue and files nothing. The id is
+matched in the title **or the body** — the generated title carries a
+`merged 8d ago` age, and an operator tidying it must not re-arm escalation into
+a duplicate per sweep. The dedupe
+read has three outcomes — found, proven absent, and **could not check** (a gh
+failure, an unparseable list, or a scan that returned its full 1000-issue page).
+"Could not check" is `action=dedupe-unchecked`, exit `1` and **nothing filed**:
+a daily sweep that read an outage as "no existing issue" would duplicate every
+overdue row and report success.
+
+`--state all` is the deliberate final-close contract: closing a follow-up ends
+escalation for that row, and reopening it (or filing by hand) resumes it. The
+sweep does not reopen or comment — that is a notification subsystem, explicitly
+out of scope.
+
+Exit `0` = every visited row got a decided arm, `1` = an undecided arm, a failed
+filing, an unchecked dedupe, or a transient read failure, `2` = usage/DB error.
 
 ### tms defect record-merge — the merge fact (tms#168)
 
@@ -273,7 +356,7 @@ unconstrained — do not assume the one-row invariant covers NULL-fingerprint ro
 | status | the fact the row proves |
 |---|---|
 | `regressed` | `regressed_at` — a detector saw the bug come back after a merged fix |
-| `verified` | `verified_at` — a detector passed against the deployed fix |
+| `verified` | `verified_at` + `deployed_sha` — the merged fix was observed **running** as exactly that commit (tms#158) |
 | `fixed` | `merged_at` — a fix is merged |
 | `fix-proposed` | `fix_pr` names a fix PR; the merge is unproven |
 | `new` | discovery only |
@@ -283,10 +366,11 @@ re-fix clears `regressed_at`, and `regression_count` keeps the history. The
 counter is incremented by **intake, at detection** — the sighting of a verified
 row that sets `regressed_at` — so one regression is counted once. The re-fix
 writer must not touch it (migration 010 replaced the column comment that said the
-reverse; #158/#159 own the clearing side). `detector`, `merged_at` and
-`regressed_at` are cross-checked by constraints — a row cannot report a
-regression it has no detector for, nor a regression/verification of a fix it
-never merged.
+reverse; #158/#159 own the clearing side). `detector`, `merged_at`,
+`regressed_at` and the `verified_at`/`deployed_sha` pair are cross-checked by
+constraints — a row cannot report a regression it has no detector for, nor a
+regression/verification of a fix it never merged, and it cannot claim a
+verification without the commit that was running (migration 011).
 
 `detector` is nullable on purpose: a defect with no re-runnable check may not
 claim automatic regression detection, and the schema enforces the
@@ -302,11 +386,14 @@ fact the `fix_pr`-is-not-`fixed` rule exists to prevent.
 
 ```bash
 # Apply (documented path) — in order; an operator who stops at 008 leaves the
-# register unable to accept a detector-filed row, and one who stops at 009
-# leaves the regression counter documented as the re-fix writer's business.
+# register unable to accept a detector-filed row, one who stops at 009 leaves
+# the regression counter documented as the re-fix writer's business, and one who
+# stops at 010 leaves a verification free to claim a fix was running without
+# recording which commit was running.
 psql service=pg-superuser -f schema/migrations/008-defect-fingerprint.sql
 psql service=pg-superuser -f schema/migrations/009-defect-intake-nullable.sql
 psql service=pg-superuser -f schema/migrations/010-defect-regression-count-semantics.sql
+psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql
 
 # What the register currently says
 psql service=bogocat_ro \

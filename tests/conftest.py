@@ -77,7 +77,9 @@ CREATE TABLE IF NOT EXISTS escaped_defects (
     CHECK (regressed_at IS NULL OR detector IS NOT NULL),
     CHECK (regressed_at IS NULL OR merged_at IS NOT NULL),
     CHECK (verified_at IS NULL OR merged_at IS NOT NULL),
-    CHECK (verified_at IS NULL OR detector IS NOT NULL)
+    CHECK (verified_at IS NULL OR detector IS NOT NULL),
+    -- 011 (tms#158): a verification must carry the sha that proves it.
+    CHECK (verified_at IS NULL OR deployed_sha IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_escaped_defects_repo_fingerprint
     ON escaped_defects (repo, fingerprint) WHERE fingerprint IS NOT NULL;
