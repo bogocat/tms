@@ -495,3 +495,32 @@ def test_the_repo_does_not_install_the_cron_entry():
             raise AssertionError(
                 "the cron file may not copy itself into /etc/cron.d: "
                 f"{line!r}")
+
+
+def test_the_cron_entry_ends_with_a_newline():
+    """A cron.d file whose last line is not newline-terminated loses that line
+    (or reads as a malformed entry); the schedule silently disappears."""
+    raw = CRON_FILE.read_bytes()
+    assert raw.endswith(b"\n"), "the cron file must end with a trailing newline"
+
+
+def test_the_cron_entry_schedules_in_local_time_not_utc():
+    """The host's cron is America/New_York; the ordering depends on keeping it.
+
+    Forcing TZ=UTC would move 05:10 UTC to ~00:10 local (EST) or ~01:10 (EDT),
+    which is *before* the 06:50/07:00 jobs in one season and after them in
+    neither — the point is that the file must not claim or set UTC at all.
+    """
+    text = CRON_FILE.read_text()
+    scheduled = [line for line in text.splitlines()
+                 if not line.lstrip().startswith("#") and line.strip()]
+
+    assert any(line.startswith("10 5 * * *") for line in scheduled), (
+        "the schedule moved off 05:10")
+    for line in scheduled:
+        assert "TZ=UTC" not in line, line
+        assert "CRON_TZ" not in line, line
+    assert "05:10 local" in text, (
+        "the header must say the schedule is local time, not UTC")
+    assert "America/New_York" in text, (
+        "the header must name the host's cron timezone")

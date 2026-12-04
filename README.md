@@ -292,12 +292,21 @@ register but not in `detectors.REGISTRY` sweeps as `unregistered`.
 #### Nightly run
 
 The cron entry is versioned at
-[`scripts/cron/tms-defect-sweep.cron`](scripts/cron/tms-defect-sweep.cron)
-(daily 05:10 UTC, append to `/var/log/tms-defect-sweep.log`, exit status logged
-too) and is **not installed by this repo**. Installing it into `/etc/cron.d` is
-an operator action; the file's header carries the exact commands and the first-run
+[`scripts/cron/tms-defect-sweep.cron`](scripts/cron/tms-defect-sweep.cron):
+**05:10 local time** (this host's cron runs America/New_York, so the entry sits
+before the 06:50 deploy-drift probe and the 07:00 book/queue battery in the same
+timezone — it deliberately does not set `TZ=UTC`), appending to
+`/var/log/tms-defect-sweep.log` with the run's exit status on its own line.
+
+It is **not installed by this repo**. Installing it into `/etc/cron.d` is an
+operator action; the file's header carries the exact commands and the first-run
 runbook (`--dry-run` first). Do not install it before the sweep and the detector
 wiring are merged into the checkout `/usr/local/bin/tms` resolves to.
+
+Nothing consumes that log yet — it is written for an operator to read and there
+is no briefing line or alert on it, so a broken night is **recorded on disk**
+before the morning jobs run, not surfaced to anyone. A consumer is a follow-up,
+not something this entry provides.
 
 ### tms defect record-merge — the merge fact (tms#168)
 
@@ -486,6 +495,9 @@ psql service=pg-superuser -f schema/migrations/008-defect-fingerprint.sql
 psql service=pg-superuser -f schema/migrations/009-defect-intake-nullable.sql
 psql service=pg-superuser -f schema/migrations/010-defect-regression-count-semantics.sql
 psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql
+# 012 only refreshes a column comment (regressed_at now names both detection
+# writers: intake and the nightly sweep). Comment-only, re-runnable.
+psql service=pg-superuser -f schema/migrations/012-defect-regression-writers.sql
 
 # What the register currently says
 psql service=bogocat_ro \

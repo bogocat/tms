@@ -21,18 +21,26 @@
 #   An incomplete sweep must not be success-shaped, and cron's only durable
 #   record is the log, so the exit status is appended to it every night.
 #
+# SCHEDULE — 05:10 LOCAL time
+#   This host's cron runs in local time (America/New_York), not UTC, so the line
+#   below fires at 05:10 local. That is the point: it is deliberately earlier than
+#   the 06:50 deploy-drift probe and the 07:00 book/queue battery, which are also
+#   local-time entries. Do NOT add TZ=UTC to this file — moving the sweep to UTC
+#   would put it *after* those jobs for most of the year and break the ordering it
+#   exists to keep. The exit-marker line timestamps in UTC and says so ("Z").
+#
 # INSTALL (operator approval required — this file is versioned, not installed)
 #   sudo cp /root/tms/scripts/cron/tms-defect-sweep.cron \
 #            /etc/cron.d/tms-defect-sweep
 #   sudo chown root:root /etc/cron.d/tms-defect-sweep
 #   sudo chmod 644 /etc/cron.d/tms-defect-sweep
 #
-#   Do NOT install this before tms#159 part 4/5 has merged (the goal of
-#   `tms defect sweep` and both live detector ids declared in
-#   tms/detectors.py). With an empty registry every candidate reports
-#   `unregistered` and exits 1 — correct, but noise until the wiring lands.
-#   The live `/usr/local/bin/tms` resolves into /root/tms; installing a cron that
-#   calls a verb that checkout does not have yet is a nightly failure.
+#   Do NOT install this before tms#159 parts 1-4 have merged (the goal of
+#   `tms defect sweep` and both live detector ids declared in tms/detectors.py).
+#   With an empty registry every candidate reports `unregistered` and exits 1 —
+#   correct, but noise until the wiring lands. The live `/usr/local/bin/tms`
+#   resolves into /root/tms; installing a cron that calls a verb that checkout
+#   does not have yet is a nightly failure.
 #
 # FIRST-RUN RUNBOOK
 #   1. sudo /usr/local/bin/tms defect sweep --dry-run
@@ -47,10 +55,16 @@
 #        Only then install the cron file and let it run nightly.
 #
 # LOG
-#   /var/log/tms-defect-sweep.log (append; one summary + one exit line per night,
-#   plus one line per candidate that was not clear). Not rotated — it grows by
-#   roughly one line per night while the candidate set is small; add the log to
-#   logrotate if the register ever grows.
+#   /var/log/tms-defect-sweep.log — appended, never truncated. Per run it holds
+#   the summary line, one line for EVERY candidate (each arm prints a record, so
+#   the volume is the candidate count, not just the failures), up to two `note:`
+#   lines for the skip counts, and the exit marker. While the candidate set is
+#   small that is a handful of lines a night; add the log to logrotate if the
+#   register grows.
+#
+#   Nothing consumes this log yet: it is written for an operator to read, not for
+#   a briefing or an alert. A consumer (morning-briefing line, alert on exit != 0)
+#   is a follow-up, not something this entry provides.
 #
 # NOTE ON `%` IN CRON LINES
 #   An unescaped `%` in a crontab or /etc/cron.d command is turned into a newline
@@ -60,6 +74,5 @@
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
 
-# 05:10 UTC daily — before the 06:50 deploy-drift probe and the 07:00 book/queue
-# battery, so a broken night is visible before the morning's other jobs run.
-10 5 * * * root /usr/local/bin/tms defect sweep >> /var/log/tms-defect-sweep.log 2>&1; echo "tms defect sweep exit=$? at $(date -u +\%FT\%TZ)" >> /var/log/tms-defect-sweep.log
+# 05:10 local (see SCHEDULE above). The marker is UTC and labelled with a Z.
+10 5 * * * root /usr/local/bin/tms defect sweep >> /var/log/tms-defect-sweep.log 2>&1; echo "tms defect sweep exit=$? at $(date -u +\%FT\%TZ)Z (UTC)" >> /var/log/tms-defect-sweep.log
