@@ -1,0 +1,78 @@
+# tms#159 — nightly regression sweep of detector-backed defects.
+#
+# WHAT IT DOES
+#   Re-runs the detector named on every defect that has been VERIFIED and has not
+#   already regressed (detector IS NOT NULL AND verified_at IS NOT NULL AND
+#   regressed_at IS NULL). A check that fires again stamps regressed_at and bumps
+#   regression_count, so `tms_review.defects_v` derives status='regressed'. A
+#   check that answers "gone" writes nothing and is reported as checked-and-clear.
+#   A check that CANNOT answer (crash, timeout, signal, unknown signal) files a
+#   defect against the detector and touches no defect row.
+#
+# WHY EVERY RUN PRINTS THE SKIP COUNTS
+#   Silence would read as "nothing regressed" when it means "nothing was
+#   checked". The summary line therefore always carries checked /
+#   skipped-no-detector / skipped-unverified / broken, zeros included.
+#
+# EXIT STATUS (why the marker line after the sweep matters)
+#   0 = every candidate got a decided arm (a found regression is success)
+#   1 = a broken or unregistered detector, or a filing that failed
+#   2 = usage / database error
+#   An incomplete sweep must not be success-shaped, and cron's only durable
+#   record is the log, so the exit status is appended to it every night.
+#
+# SCHEDULE — 05:10 LOCAL time
+#   This host's cron runs in local time (America/New_York), not UTC, so the line
+#   below fires at 05:10 local. That is the point: it is deliberately earlier than
+#   the 06:50 deploy-drift probe and the 07:00 book/queue battery, which are also
+#   local-time entries. Do NOT add TZ=UTC to this file — moving the sweep to UTC
+#   would put it *after* those jobs for most of the year and break the ordering it
+#   exists to keep. The exit-marker line timestamps in UTC and says so ("Z").
+#
+# INSTALL (operator approval required — this file is versioned, not installed)
+#   sudo cp /root/tms/scripts/cron/tms-defect-sweep.cron \
+#            /etc/cron.d/tms-defect-sweep
+#   sudo chown root:root /etc/cron.d/tms-defect-sweep
+#   sudo chmod 644 /etc/cron.d/tms-defect-sweep
+#
+#   Do NOT install this before tms#159 parts 1-4 have merged (the goal of
+#   `tms defect sweep` and both live detector ids declared in tms/detectors.py).
+#   With an empty registry every candidate reports `unregistered` and exits 1 —
+#   correct, but noise until the wiring lands. The live `/usr/local/bin/tms`
+#   resolves into /root/tms; installing a cron that calls a verb that checkout
+#   does not have yet is a nightly failure.
+#
+# FIRST-RUN RUNBOOK
+#   1. sudo /usr/local/bin/tms defect sweep --dry-run
+#        Expect: `counts candidates=<n> checked=<n> ... skipped-no-detector=<n>
+#        skipped-unverified=<n>` and NO writes (it runs the checks, files
+#        nothing, stamps nothing). Every arm listed in the sweep docstring must
+#        appear, zeros included.
+#   2. sudo /usr/local/bin/tms defect sweep    # one real run by hand
+#   3. tail -5 /var/log/tms-defect-sweep.log   # summary line + exit=
+#   4. psql service=bogocat_ro -c "SELECT status, count(*) FROM
+#        tms_review.defects_v GROUP BY 1"
+#        Only then install the cron file and let it run nightly.
+#
+# LOG
+#   /var/log/tms-defect-sweep.log — appended, never truncated. Per run it holds
+#   the summary line, one line for EVERY candidate (each arm prints a record, so
+#   the volume is the candidate count, not just the failures), up to two `note:`
+#   lines for the skip counts, and the exit marker. While the candidate set is
+#   small that is a handful of lines a night; add the log to logrotate if the
+#   register grows.
+#
+#   Nothing consumes this log yet: it is written for an operator to read, not for
+#   a briefing or an alert. A consumer (morning-briefing line, alert on exit != 0)
+#   is a follow-up, not something this entry provides.
+#
+# NOTE ON `%` IN CRON LINES
+#   An unescaped `%` in a crontab or /etc/cron.d command is turned into a newline
+#   by cron before the shell sees it (distillery#913). The `date` format below is
+#   therefore escaped as \%F and \%T; keep it that way if you edit the line.
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# 05:10 local (see SCHEDULE above). The marker is UTC and labelled with a Z.
+10 5 * * * root /usr/local/bin/tms defect sweep >> /var/log/tms-defect-sweep.log 2>&1; echo "tms defect sweep exit=$? at $(date -u +\%FT\%TZ)Z (UTC)" >> /var/log/tms-defect-sweep.log
