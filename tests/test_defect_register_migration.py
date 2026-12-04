@@ -663,3 +663,136 @@ def test_012_applies_twice_on_postgres_and_rewrites_the_comment(scratch_db):
     assert "#159" in after["regressed_at"]
     # 010/008's regression_count contract is untouched by this migration.
     assert after["regression_count"] == before["regression_count"]
+
+
+# ── 013: regression_count's comment names both writers (tms#159) ──
+
+
+MIGRATION_013 = MIGRATIONS / "013-defect-regression-count-writers.sql"
+MIGRATION_010 = MIGRATIONS / "010-defect-regression-count-semantics.sql"
+
+ROLLBACK_BEGIN = "-- ROLLBACK-BEGIN"
+ROLLBACK_END = "-- ROLLBACK-END"
+
+
+def _rollback_sql():
+    """The exact rollback statement the migration documents, de-commented.
+
+    Kept as a marker-delimited block in the file so the rollback that ships is
+    the rollback a test proves — not a copy that can drift from it.
+    """
+    lines = MIGRATION_013.read_text().splitlines()
+    start = lines.index(ROLLBACK_BEGIN) + 1
+    end = lines.index(ROLLBACK_END)
+    return "\n".join(line[3:] if line.startswith("-- ") else line.lstrip("-")
+                     for line in lines[start:end]).strip()
+
+
+def _comment_sql(column):
+    return f"""
+        SELECT col_description('tms_review.escaped_defects'::regclass,
+                               (SELECT attnum
+                                  FROM pg_attribute
+                                 WHERE attrelid =
+                                       'tms_review.escaped_defects'::regclass
+                                   AND attname = '{column}'))
+    """
+
+
+def test_013_exists_and_names_both_detection_writers():
+    assert MIGRATION_013.is_file(), f"missing {MIGRATION_013.name}"
+    text = MIGRATION_013.read_text()
+
+    assert "INTAKE (#157)" in text
+    assert "SWEEP (#159" in text
+    assert "lib/tms/defect_sweep.py" in text, (
+        "the comment must name the code path that increments the counter")
+
+
+def test_013_preserves_the_detection_time_and_once_only_semantics():
+    text = MIGRATION_013.read_text()
+
+    assert "at DETECTION" in text
+    assert "counted once" in text
+    assert "must NOT increment" in text, (
+        "the re-fix rule is the part a reader acts on; it may not be dropped")
+    assert "recurrence_count" in text, (
+        "the comment must keep the regression-vs-recurrence separation")
+
+
+def test_013_is_comment_only_and_re_runnable():
+    text = MIGRATION_013.read_text()
+    body = "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("--"))
+
+    assert "COMMENT ON COLUMN tms_review.escaped_defects.regression_count" in body
+    for forbidden in ("ALTER TABLE", "CREATE ", "DROP ", "INSERT INTO",
+                      "UPDATE ", "DELETE FROM", "GRANT ", "REVOKE "):
+        assert forbidden not in body, (
+            f"013 must be comment-only, found {forbidden!r}")
+    assert body.count("COMMENT ON") == 1
+    assert "BEGIN;" in body and "COMMIT;" in body
+
+
+def test_013_does_not_restate_the_regressed_at_contract():
+    """012 owns that comment; 013 corrects only the counter."""
+    text = MIGRATION_013.read_text()
+    assert "COMMENT ON COLUMN tms_review.escaped_defects.regressed_at" not in text
+
+
+def test_013_ships_a_rollback_that_restores_010s_text():
+    rollback = _rollback_sql()
+    assert rollback.startswith("COMMENT ON COLUMN tms_review.escaped_defects"
+                               ".regression_count IS")
+    # 010's own sentence, which the rollback must reproduce verbatim.
+    assert "Incremented by defect INTAKE (#157) at DETECTION" in rollback
+
+
+def test_013_is_not_applied_by_the_repo():
+    """It ships unapplied: an operator applies it after merge."""
+    text = MIGRATION_013.read_text()
+    assert "NOT applied by the PR that ships this file" in text
+
+
+@_needs_db()
+def test_013_read_back_on_postgres_then_rollback_restores_010(scratch_db):
+    """The whole claim, on a scratch database: read-back, re-run, rollback.
+
+    010 first, because 013 supersedes *its* comment — applying 013 over 008's
+    text would prove nothing about the statement this migration replaces.
+    Nothing here touches the unified database; the fixture drops the DB.
+    """
+    service = os.environ[SERVICE_ENV]
+    _psql(service, "-f", str(MIGRATION_010), dbname=scratch_db)
+    before = _rows(service, scratch_db,
+                   _comment_sql("regression_count"))[0][0]
+    assert "Incremented by defect INTAKE (#157)" in before
+    assert "SWEEP" not in before, "010 should not already name the sweep"
+
+    _psql(service, "-f", str(MIGRATION_013), dbname=scratch_db)
+    _psql(service, "-f", str(MIGRATION_013), dbname=scratch_db)  # re-runnable
+
+    after = _rows(service, scratch_db, _comment_sql("regression_count"))[0][0]
+    print("\n--- scratch DB read-back (regression_count) ---")
+    print("BEFORE (010):", before)
+    print("AFTER  (013):", after)
+    assert "defect INTAKE (#157)" in after
+    assert "regression SWEEP (#159" in after
+    assert "lib/tms/defect_sweep.py" in after
+    # Semantics preserved, not rewritten.
+    assert "at DETECTION" in after
+    assert "counted once" in after
+    assert "must NOT increment" in after
+    assert "recurrence_count" in after
+    # The regressed_at comment 012 owns is untouched by 013.
+    regressed_at = _rows(service, scratch_db,
+                         _comment_sql("regressed_at"))[0][0]
+    assert "TWO detection writers" not in (regressed_at or "")
+
+    # Rollback: the documented statement restores 010's text byte-for-byte.
+    _psql(service, "-c", _rollback_sql(), dbname=scratch_db)
+    restored = _rows(service, scratch_db,
+                     _comment_sql("regression_count"))[0][0]
+    print("ROLLBACK     :", restored)
+    print("restored == before:", restored == before)
+    assert restored == before

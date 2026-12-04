@@ -459,12 +459,12 @@ unconstrained — do not assume the one-row invariant covers NULL-fingerprint ro
 
 `regressed` is a *current* state, not a history flag: the writer that verifies a
 re-fix clears `regressed_at`, and `regression_count` keeps the history. The
-counter is incremented by **intake, at detection** — the sighting of a verified
-row that sets `regressed_at` — so one regression is counted once. The re-fix
-writer must not touch it (migration 010 replaced the column comment that said the
-reverse; #158/#159 own the clearing side). The nightly sweep (#159,
-`tms defect sweep`) is a second *detection* writer: it sets `regressed_at` and
-bumps `regression_count` for a verified row whose detector fires again, and it
+counter is incremented **at detection, by either detection writer** — intake
+(#157) when a producer re-sights a verified row, or the nightly sweep (#159,
+`tms defect sweep`) when it re-runs a verified row's detector and the check fires
+again — so one regression is counted once. The re-fix writer must not touch it
+(migration 010 replaced the column comment that said the reverse; #158 owns the
+clearing side; 013 names both detection writers in that comment). The sweep
 deliberately leaves `recurrence_count`/`last_seen_at` alone — a regression is not
 a recurrence. `detector`, `merged_at`,
 `regressed_at` and the `verified_at`/`deployed_sha` pair are cross-checked by
@@ -495,9 +495,11 @@ psql service=pg-superuser -f schema/migrations/008-defect-fingerprint.sql
 psql service=pg-superuser -f schema/migrations/009-defect-intake-nullable.sql
 psql service=pg-superuser -f schema/migrations/010-defect-regression-count-semantics.sql
 psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql
-# 012 only refreshes a column comment (regressed_at now names both detection
-# writers: intake and the nightly sweep). Comment-only, re-runnable.
+# 012 and 013 only refresh two column comments (both regression writers are now
+# named, no semantics change). Comment-only, re-runnable, and applied by an
+# operator after merge.
 psql service=pg-superuser -f schema/migrations/012-defect-regression-writers.sql
+psql service=pg-superuser -f schema/migrations/013-defect-regression-count-writers.sql
 
 # What the register currently says
 psql service=bogocat_ro \

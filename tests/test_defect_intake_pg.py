@@ -231,9 +231,17 @@ def test_migration_010_replaces_the_counter_comment():
     assert text.count("BEGIN;") == 1 and text.count("COMMIT;") == 1
 
 
-def test_readme_states_intake_increments_the_counter():
+def test_readme_states_the_counter_moves_at_detection_and_names_both_writers():
     """Three places said the opposite of the code. The README is one of them and
-    it is the one a human reads first."""
+    it is the one a human reads first.
+
+    Originally this pinned "incremented by **intake, at detection**". Since
+    tms#159 there are two detection writers, so naming only intake is the
+    opposite of the code in the other direction — the README must name both and
+    keep the detection-time rule (migration 013 does the same for the column
+    comment).
+    """
     readme = (Path("README.md").resolve()).read_text()
-    assert "incremented by **intake, at detection**" in readme
+    assert "at detection, by either detection writer" in readme
+    assert "intake" in readme and "nightly sweep" in readme
     assert "must not touch it" in readme
