@@ -47,6 +47,7 @@ import datetime
 import sys
 from dataclasses import dataclass
 
+from tms import detectors as contract
 from tms.producers import (Finding, build_parser, fetch, file_findings,
                            json_payload, rows_as_dicts, utc_now)
 
@@ -186,6 +187,35 @@ def sweep(repo=DEFAULT_REPO, dry_run=False, since_days=0, now=None, write=print)
     return file_findings(DETECTOR, repo, findings, dry_run=dry_run, write=write)
 
 
+#: Every signal this detector can answer a per-fingerprint check about. A row
+#: naming a signal outside this set is a check this detector cannot perform, and
+#: ``check()`` says so with exit 2 rather than answering "absent".
+SIGNALS = tuple(sorted(rule.signal for rule in RULES.values()))
+
+
+def check(fingerprint, *, since_days=0, now=None):
+    """Re-ask this detector about ONE fingerprint — the #159 sweep interface.
+
+    Same rules and same window semantics as the sweep (:func:`collect`),
+    narrowed to the single ``(signal, stable-key)`` the register row names: ``0``
+    when that silent success is still the latest run for that item, ``1`` when it
+    is gone (a later run wrote content, or the item no longer has an empty
+    payload) — which is exactly what a verified fix looks like from here.
+    """
+    _named, signal, key = contract.split_fingerprint(fingerprint,
+                                                   detector_id=DETECTOR)
+    if signal not in SIGNALS:
+        raise ValueError(
+            f"{DETECTOR} emits {list(SIGNALS)}; the row asks about signal "
+            f"{signal!r}, which this detector cannot answer")
+    findings = collect(since_days=since_days, now=now)
+    matching = [finding for finding in findings
+                if finding.signal == signal and finding.key == key]
+    for finding in matching:
+        print(finding.description)
+    return contract.EXIT_PRESENT if matching else contract.EXIT_ABSENT
+
+
 def main(argv=None):
     parser = build_parser(
         "python3 -m tms.producers.distillery_silent_success",
@@ -197,7 +227,21 @@ def main(argv=None):
     parser.add_argument("--since-days", type=int, default=0,
                         help="only consider runs started in the last N days "
                              "(default: the whole ledger)")
+    parser.add_argument(
+        "--check", metavar="FINGERPRINT", default=None,
+        help="answer the tms#159 sweep about ONE fingerprint instead of "
+             "sweeping: exit 0 = still present, 1 = absent, 2 = this check "
+             "cannot answer")
     args = parser.parse_args(argv)
+    if args.check:
+        try:
+            return check(args.check, since_days=args.since_days)
+        except Exception as exc:  # noqa: BLE001 — the exit-status contract
+            # Exit 2, never 1: an exception is not the answer "the condition is
+            # absent", and exit 1 would be read as checked-and-clear.
+            print(f"{DETECTOR}: check {args.check} failed: {exc}",
+                  file=sys.stderr)
+            return 2
     filed = sweep(repo=args.repo, dry_run=args.dry_run,
                   since_days=args.since_days)
     mode = "would file" if args.dry_run else "filed"

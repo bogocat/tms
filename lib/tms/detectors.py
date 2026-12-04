@@ -527,3 +527,37 @@ def run_detector(detector, *, repo, fingerprint, runner=None, env=None):
     return DetectorResult(result, detector.id, argv, exit_code=returncode,
                           reason=reason, stdout=_text(stdout),
                           stderr=_text(stderr))
+
+
+# ── declarations ────────────────────────────────────────────────
+#
+# The inventory. An id may only appear here once its command honours the
+# exit-status contract above; an id that appears in the register but not here is
+# reported by the sweep as `unregistered` and is never counted checked-and-clear.
+#
+# Both entries are detectors that already existed (#157's producers, which file
+# findings into the register). This is wiring, not new detection: each grows a
+# `--check <fingerprint>` mode that re-asks *its own rules* about the one
+# `(signal, stable-key)` a register row names, and answers 0 / 1 / 2.
+#
+# `owner_repo` is `tms` because the command that runs the check is tms code: a
+# broken check is a defect in the tool, not in the pipeline it watches.
+
+register(Detector(
+    id="pipeline-health",
+    command=("python3", "-m", "tms.producers.pipeline_health", "--check",
+             "{fingerprint}"),
+    owner_repo="tms",
+    description="home-portal's book-pipeline health signals, re-asked about one "
+                "book: junction drift, quote decay, missing distillation, "
+                "stalled runs",
+))
+
+register(Detector(
+    id="distillery-silent-success",
+    command=("python3", "-m", "tms.producers.distillery_silent_success",
+             "--check", "{fingerprint}"),
+    owner_repo="tms",
+    description="distillery runs that recorded success while their required "
+                "content fields were empty, re-asked about one item",
+))
