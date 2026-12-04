@@ -444,3 +444,54 @@ def test_the_guarded_write_pins_the_verified_at_that_was_read(test_db):
     assert ds._stamp_regression("d1", "2026-12-02T00:00:00+00:00",
                                 "2026-11-01T00:00:00+00:00") is False
     assert _facts(test_db, "d1")["regression_count"] == 1
+
+
+# ── the cron entry: versioned here, installed by an operator ─────
+
+
+CRON_FILE = Path(__file__).resolve().parent.parent / "scripts" / "cron" / \
+    "tms-defect-sweep.cron"
+
+
+def test_the_cron_entry_is_versioned_with_the_sweep_it_runs():
+    text = CRON_FILE.read_text()
+
+    assert "/usr/local/bin/tms defect sweep" in text
+    assert "/var/log/tms-defect-sweep.log" in text
+
+
+def test_the_cron_entry_logs_the_exit_status():
+    """cron's only durable record is the log.
+
+    Without the marker a night that exited 1 (a broken detector, an incomplete
+    sweep) is indistinguishable from a clean one once the job has returned.
+    """
+    text = CRON_FILE.read_text()
+    sweep_line = [line for line in text.splitlines()
+                  if "/usr/local/bin/tms defect sweep" in line and
+                  not line.lstrip().startswith("#")]
+    assert len(sweep_line) == 1, "exactly one scheduled line"
+    assert "exit=$?" in sweep_line[0]
+
+
+def test_the_cron_entry_escapes_percent_as_cron_requires():
+    """An unescaped `%` becomes a newline before the shell sees it (dist#913)."""
+    text = CRON_FILE.read_text()
+    scheduled = [line for line in text.splitlines()
+                 if not line.lstrip().startswith("#") and line.strip()]
+    date_lines = [line for line in scheduled if "date -u" in line]
+    assert date_lines, "the exit marker no longer timestamps the run"
+    for line in date_lines:
+        assert "%" not in line.replace("\\%", ""), (
+            "unescaped % in a cron line becomes a newline")
+
+
+def test_the_repo_does_not_install_the_cron_entry():
+    """Installing is an operator action (tms#159 gate: version the file only)."""
+    text = CRON_FILE.read_text()
+    assert "/etc/cron.d" in text, "the install path must be documented"
+    for line in text.splitlines():
+        if "/etc/cron.d" in line and not line.lstrip().startswith("#"):
+            raise AssertionError(
+                "the cron file may not copy itself into /etc/cron.d: "
+                f"{line!r}")

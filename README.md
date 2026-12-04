@@ -76,6 +76,7 @@ tms defect record-merge  record merged_at from a fix PR's merge event (tms#168)
 tms defect deployed-sha  which commit the running pod serves, read-only (tms#158)
 tms defect verify       set deployed_sha + verified_at when the fix is running (tms#158)
 tms defect overdue      file a follow-up when a merged fix never deploys (tms#158)
+tms defect sweep        re-run the detectors of verified defects (tms#159)
 ```
 
 ### tms defect deployed-sha — the deploy fact (tms#158)
@@ -211,6 +212,92 @@ out of scope.
 
 Exit `0` = every visited row got a decided arm, `1` = an undecided arm, a failed
 filing, an unchecked dedupe, or a transient read failure, `2` = usage/DB error.
+
+### tms defect sweep — re-testing what was verified (tms#159)
+
+```
+tms defect sweep [--dry-run] [--json]
+```
+
+`verified_at` is otherwise a permanent claim: the check passed the day it ran and
+the register can never say otherwise. This sweep re-runs the detector of every
+row that is verified and not already regressed — the issue's predicate verbatim,
+`detector IS NOT NULL AND verified_at IS NOT NULL AND regressed_at IS NULL`.
+
+| arm | fact | write |
+|---|---|---|
+| `regressed` | the detector fired again | sets `regressed_at`, bumps `regression_count` |
+| `clear` | the detector ran, the condition is gone | none — the checked-and-clear report |
+| `broken` | the check could not answer (crash, timeout, signal, unspawnable) | files a defect **against the detector**; the defect row is untouched |
+| `unregistered` | the row names a detector nobody declared, or a fingerprint that cannot name one | none — nothing is run |
+| `skipped-no-detector` | `detector IS NULL` | none — never a candidate |
+| `skipped-unverified` | a detector exists, `verified_at IS NULL` | none — the verifier's row |
+
+Every arm prints every run, zeros included:
+
+```
+counts candidates=2 checked=2 regressed=1 clear=1 broken=0 unregistered=0 skipped-no-detector=4 skipped-unverified=97
+```
+
+`checked` counts only rows whose detector was actually invoked
+(`regressed + clear + broken`), so a night where every candidate is
+`unregistered` reports `checked=0` — it does not look like a pass.
+`skipped-no-detector` counts **every** detector-less row, not just merged ones:
+migration 008 already makes `verified_at` without a detector impossible, so "can
+never be re-checked" is exactly "has no detector", and counting only the merged
+subset would hide the newest coverage holes.
+
+Only the two regression columns move — deliberately **not** through
+`record_defect()`, whose verified-row arm also bumps `recurrence_count`. A
+regression is not a recurrence: `recurrence_count` and `last_seen_at` are
+untouched, `status` stays derived, and a stamped `regressed_at` *is* the register
+reopening the defect (no GitHub issue is reopened or commented on). The guarded
+`UPDATE … WHERE … regressed_at IS NULL RETURNING` means a second night cannot
+double-count one regression, and a sweep that loses the guard reports
+`written=False reason=update-guarded` instead of claiming a stamp it did not make.
+
+A **broken** check files a `logic` defect in the detector's owner repo
+(`tms`) with `detector=None` and a `manual:<sha256>` fingerprint keyed on the
+detector id only, so the second night is a `recurred` on one row rather than a
+row per night per affected defect. The filing carries the reason and the check's
+captured stderr.
+
+Exit `0` = every candidate got a decided arm (a found regression is a successful
+sweep, like intake's `recurred`); `1` = a broken or unregistered detector, or a
+filing that failed — an incomplete sweep must not be success-shaped; `2` =
+usage/DB error. `--dry-run` runs the checks and writes and files nothing.
+
+#### The detector interface
+
+A detector id resolves to a declared command and a result contract
+(`tms/detectors.py`):
+
+| exit | meaning |
+|---|---|
+| `0` | the condition is **present** — the defect is back |
+| `1` | **absent** — checked, clear |
+| anything else | the check itself is **broken** (crash, timeout, signal, unspawnable) |
+
+The argv is a tuple of literals plus five placeholders expanded from the row —
+`{detector}`, `{repo}`, `{signal}`, `{key}`, `{fingerprint}` — never a shell. An
+undeclared placeholder is refused at declaration time, because a typo'd
+`{fingerpint}` reaching a check as a literal makes it answer "absent" for the
+truly wrong reason. Both live ids are declared (`pipeline-health`,
+`distillery-silent-success`), each backed by its producer's
+`--check <fingerprint>` mode, which re-asks that producer's own rules about the
+one `(signal, stable-key)` the row names. Adding a detector is one `register()`
+entry plus a command that honours the contract; an id that appears in the
+register but not in `detectors.REGISTRY` sweeps as `unregistered`.
+
+#### Nightly run
+
+The cron entry is versioned at
+[`scripts/cron/tms-defect-sweep.cron`](scripts/cron/tms-defect-sweep.cron)
+(daily 05:10 UTC, append to `/var/log/tms-defect-sweep.log`, exit status logged
+too) and is **not installed by this repo**. Installing it into `/etc/cron.d` is
+an operator action; the file's header carries the exact commands and the first-run
+runbook (`--dry-run` first). Do not install it before the sweep and the detector
+wiring are merged into the checkout `/usr/local/bin/tms` resolves to.
 
 ### tms defect record-merge — the merge fact (tms#168)
 
@@ -366,7 +453,11 @@ re-fix clears `regressed_at`, and `regression_count` keeps the history. The
 counter is incremented by **intake, at detection** — the sighting of a verified
 row that sets `regressed_at` — so one regression is counted once. The re-fix
 writer must not touch it (migration 010 replaced the column comment that said the
-reverse; #158/#159 own the clearing side). `detector`, `merged_at`,
+reverse; #158/#159 own the clearing side). The nightly sweep (#159,
+`tms defect sweep`) is a second *detection* writer: it sets `regressed_at` and
+bumps `regression_count` for a verified row whose detector fires again, and it
+deliberately leaves `recurrence_count`/`last_seen_at` alone — a regression is not
+a recurrence. `detector`, `merged_at`,
 `regressed_at` and the `verified_at`/`deployed_sha` pair are cross-checked by
 constraints — a row cannot report a regression it has no detector for, nor a
 regression/verification of a fix it never merged, and it cannot claim a
@@ -377,7 +468,8 @@ claim automatic regression detection, and the schema enforces the
 consequence (`regressed_at` requires `detector`). The naming convention is live
 with intake (#157): a producer supplies `<detector>:<signal>:<stable-key>` and
 intake rejects a detector-sourced fingerprint that is not prefixed with its own
-detector id. Verification is #158/#159.
+detector id. Verification is #158; re-testing what was verified is the nightly
+sweep (#159, below).
 
 `introducing_pr` and `introducing_commit` are nullable too (migration 009), for
 the same reason: a defect filed by a detector has **no introducing PR** to name,
