@@ -312,6 +312,101 @@ def test_a_permanent_absence_is_decided_and_exits_zero(test_db, monkeypatch):
     assert dv.main(["verify", DEFECT]) == 0
 
 
+def test_a_partial_rollout_is_undecided_and_exits_one(test_db, monkeypatch,
+                                                     capsys):
+    """Two replicas serving different commits is a rollout in flight, not a fact.
+
+    ``workloads-disagree`` cannot be anything but transient: the next read
+    resolves it. Reporting it as a decided arm while nothing was proven is the
+    success-shaped failure this verb was written to stop (cron reads the exit
+    code, not the counts line).
+    """
+    _insert(test_db)
+    pods = [_pod("home-portal-79fb84fd8b-84qqt",
+                 image="10.89.97.201:30500/home-portal:v1.1.316"),
+            _pod("home-portal-5d4c7b9f6d-2xkzp",
+                 image="10.89.97.201:30500/home-portal:v1.0.1")]
+    kube = kubectl({"home-portal": pods})[0]
+    gh_run = gh(tags={"v1.1.316": RUNNING, "v1.0.1": OLDER})[0]
+
+    rec = _verify(kube, gh_run)
+
+    assert (rec.arm, rec.reason) == (dv.DEPLOY_UNOBSERVABLE,
+                                     "workloads-disagree")
+    assert rec.infra_failure is True
+    assert rec.written is False
+
+    monkeypatch.setattr(dv._deploy, "_run_kubectl", kube)
+    monkeypatch.setattr(dv._merge, "_run_gh", gh_run)
+    assert dv.main(["verify", DEFECT]) == 1
+    assert "reason=workloads-disagree" in capsys.readouterr().out
+
+
+def test_no_running_pod_is_undecided_and_exits_one(test_db, monkeypatch):
+    """A Pending/CrashLoop pod is the shape a rollout has mid-flight."""
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(phase="Pending")]})[0]
+
+    rec = _verify(kube)
+
+    assert (rec.arm, rec.reason) == (dv.DEPLOY_UNOBSERVABLE, "no-running-pod")
+    assert rec.infra_failure is True
+
+    monkeypatch.setattr(dv._deploy, "_run_kubectl", kube)
+    monkeypatch.setattr(dv._merge, "_run_gh", gh()[0])
+    assert dv.main(["verify", DEFECT]) == 1
+
+
+def test_a_missing_app_container_is_a_decided_config_fact(test_db,
+                                                          monkeypatch):
+    """Pods are up but none runs the registered container: a registry fact.
+
+    ``container-absent`` is decided (exit 0) on purpose — the registry entry,
+    not a rollout, is what is wrong, so waiting can never change the answer.
+    """
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(container="sidecar")]})[0]
+
+    rec = _verify(kube)
+
+    assert (rec.arm, rec.reason) == (dv.DEPLOY_UNOBSERVABLE,
+                                     "container-absent")
+    assert rec.infra_failure is False
+
+    monkeypatch.setattr(dv._deploy, "_run_kubectl", kube)
+    monkeypatch.setattr(dv._merge, "_run_gh", gh()[0])
+    assert dv.main(["verify", DEFECT]) == 0
+
+
+def test_a_gh_outage_on_the_containment_compare_is_an_outage(test_db):
+    """A compare that never answered is an outage, not an unreadable status.
+
+    ``compare-unproven`` is for a status this module does not read. Both are
+    exit 1 through ``containment-unproven``, but only one of them belongs in
+    the ``failures`` count a cron watches.
+    """
+    _insert(test_db)
+
+    def gh_run(argv):
+        if argv[0] == "pr":
+            return 0, json.dumps(MERGED_PR), ""
+        endpoint = argv[1]
+        if "/compare/" in endpoint:
+            refs = endpoint.rsplit("/compare/", 1)[1]
+            if refs.endswith(RUNNING):
+                return 1, "", "gh: HTTP 502"
+            return 0, json.dumps({"status": "ahead"}), ""
+        if "/commits/" in endpoint:
+            return 0, json.dumps({"sha": RUNNING}), ""
+        return 0, json.dumps({"default_branch": "main"}), ""
+
+    rec = _verify(gh_run=gh_run)
+
+    assert (rec.arm, rec.reason) == (dv.CONTAINMENT_UNPROVEN, "gh-failure")
+    assert rec.infra_failure is True
+    assert rec.written is False
+
+
 def test_a_merged_row_with_no_fix_pr_is_unresolved_not_guessed(test_db):
     """merged_at proves a merge; without a fix_pr there is no event to re-read."""
     _insert(test_db, fix_pr=None)
@@ -414,7 +509,10 @@ def test_cli_exit_zero_when_decided_and_one_when_undecided(test_db, monkeypatch,
     assert capsys.readouterr().out.startswith("verified defect=")
 
 
-def test_cli_reports_a_missing_row_without_a_traceback(capsys):
+def test_cli_reports_a_missing_row_without_a_traceback(test_db, capsys):
+    # ``test_db`` is not decoration: without it this test opens the *live*
+    # register through ~/.config/bogocat/db.conf and passes only where that
+    # file happens to resolve (the pre-push gate must not read prod).
     assert dv.main(["verify", "00000000-0000-4000-8000-000000000000"]) == 2
     assert "no defect" in capsys.readouterr().err
 

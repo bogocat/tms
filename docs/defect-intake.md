@@ -288,9 +288,9 @@ nothing.
 | `not-deployed` | running commit provably predates the merge (compare `behind`) | none — stays `fixed` |
 | `no-merge` | `merged_at IS NULL` | none — #168's writer owns the row |
 | `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none — no reads |
-| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down) | none |
+| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down, no running pod, split replicas, container absent) | none |
 | `merge-unresolved` | the merge event cannot be re-read (gh failure, closed-unmerged, `merged_at` with no `fix_pr`) | none |
-| `containment-unproven` | the compare API decided neither way — including `diverged`, which proves non-ancestry but not non-deployment | none |
+| `containment-unproven` | the compare API decided neither way — including `diverged`, which proves non-ancestry but not non-deployment — or the compare call failed | none |
 
 ```bash
 tms defect deployed-sha <repo> [--json]                 # evidence, read-only
@@ -308,10 +308,15 @@ reported as a failed deploy. Status is never written: `verified` appears in
 Exit `0` means every visited row got a *decided* arm — not that anything was
 verified: a register whose only merged row carries no detector prints
 `no-detector` and exits `0` forever, and the counts line says so. Exit `1` is an
-undecided arm **or** a transient read failure (`kubectl-failure`/`gh-failure`),
-because an outage must not be success-shaped. A permanent absence
-(`no-deployment-registered`, `moving-tag`, `tag-unresolved`) is a decided fact
-and stays `0`.
+undecided arm **or** a read that proved nothing and can change on a later read —
+`kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`,
+`workloads-disagree` (`UNDECIDED_REASONS` in `lib/tms/defect_verify.py`) —
+because an outage or a rollout in flight must not be success-shaped: a
+`--pending` sweep run mid-rollout reports a failure, not a healthy sweep. A
+permanent fact about an app (`no-deployment-registered`, `moving-tag`,
+`tag-unresolved`) is decided and stays `0`, as does `container-absent` — pods
+are up but none runs the registered container, so the *registry entry* is wrong
+rather than a rollout being in flight, and no later read changes that.
 
 Applied by: `psql service=pg-superuser -f schema/migrations/011-verification-requires-deployed-sha.sql`.
 Re-runnable: the constraint is added inside a `pg_constraint` guard and the
