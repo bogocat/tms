@@ -87,11 +87,20 @@ non-sweep that looks exactly like "no defects today".
 
 import sys
 
+from tms import detectors as contract
 from tms.producers import (Finding, build_parser, fetch, file_findings,
                           rows_as_dicts)
 
 DETECTOR = "pipeline-health"
 DEFAULT_REPO = "distillery"
+
+#: Every signal this detector can answer a per-fingerprint check about. A row
+#: naming a signal outside this set is a check this detector cannot perform, and
+#: ``check()`` says so with exit 2 rather than answering "absent".
+SIGNALS = (
+    "missing-distillation", "insufficient-source-text", "core-extract-failed",
+    "distillation-stalled", "junction-drift", "quote-decay", "stale-run",
+)
 
 #: The floor home-portal's page uses (`near_verbatim_rate < 0.65` counts as
 #: decay). Kept here as a named constant so a threshold change is a visible edit.
@@ -239,9 +248,14 @@ def _missing_distillation_findings(item_id, label, passes, run):
 
 
 def collect(near_verbatim_floor=NEAR_VERBATIM_FLOOR):
-    books = rows_as_dicts(BOOK_COLUMNS, fetch(BOOK_SQL))
-    ledger = rows_as_dicts(LEDGER_COLUMNS, fetch(LEDGER_SQL))
+    books, ledger = upstream_rows()
     return find_findings(books, ledger, near_verbatim_floor=near_verbatim_floor)
+
+
+def upstream_rows():
+    """Both source reads, unfiltered — the one place the query pair is named."""
+    return (rows_as_dicts(BOOK_COLUMNS, fetch(BOOK_SQL)),
+            rows_as_dicts(LEDGER_COLUMNS, fetch(LEDGER_SQL)))
 
 
 def sweep(repo=DEFAULT_REPO, dry_run=False, write=print,
@@ -251,14 +265,80 @@ def sweep(repo=DEFAULT_REPO, dry_run=False, write=print,
     return file_findings(DETECTOR, repo, findings, dry_run=dry_run, write=write)
 
 
+class UpstreamEmpty(ValueError):
+    """The source view returned no rows, so nothing was observed.
+
+    "No books" is not "the finding is gone": answering 0/1 off an empty read is
+    the absence-of-evidence-selects-the-negative-claim failure (ADR-003), and
+    under the sweep it would report a verified fix as holding when the check
+    could not see any data at all.
+    """
+
+
+def check(fingerprint, *, near_verbatim_floor=NEAR_VERBATIM_FLOOR):
+    """Re-ask this detector about ONE fingerprint — the #159 sweep interface.
+
+    Same rules as the sweep (:func:`collect`), narrowed to the single
+    ``(signal, stable-key)`` the register row names: ``0`` when that finding is
+    still present, ``1`` when it is gone. Nothing here files, and nothing decides
+    whether the finding is worth fixing — it answers the question the register
+    asks.
+
+    The signal must be one this detector emits. A row naming any other signal is
+    a check this detector cannot perform, so it raises instead of answering
+    "absent": the sweep turns that into ``unregistered``/``broken`` rather than a
+    healthy clear it has no evidence for. An empty view is the same refusal for a
+    different reason — see :class:`UpstreamEmpty`.
+    """
+    _named, signal, key = contract.split_fingerprint(fingerprint,
+                                                    detector_id=DETECTOR)
+    if signal not in SIGNALS:
+        raise ValueError(
+            f"{DETECTOR} emits {sorted(SIGNALS)}; the row asks about "
+            f"signal {signal!r}, which this detector cannot answer")
+    books, ledger = upstream_rows()
+    if not books:
+        raise UpstreamEmpty(
+            f"{DETECTOR}: bogocat.v_pipeline_health_book returned no rows — "
+            "nothing was observed, so 'absent' cannot be the answer")
+    findings = find_findings(books, ledger, near_verbatim_floor=near_verbatim_floor)
+    matching = [finding for finding in findings
+                if finding.signal == signal and finding.key == key]
+    for finding in matching:
+        print(finding.description)
+    return contract.EXIT_PRESENT if matching else contract.EXIT_ABSENT
+
+
 def main(argv=None):
-    args = build_parser(
+    parser = build_parser(
         "python3 -m tms.producers.pipeline_health",
         DETECTOR,
         "File the book-digest pipeline's silent failures into the defect "
         "register.",
         DEFAULT_REPO,
-    ).parse_args(argv)
+    )
+    parser.add_argument(
+        "--check", metavar="FINGERPRINT", default=None,
+        help="answer the tms#159 sweep about ONE fingerprint instead of "
+             "sweeping: exit 0 = still present, 1 = absent, 2 = this check "
+             "cannot answer. Read-only: --repo and --dry-run are not used "
+             "with it")
+    args = parser.parse_args(argv)
+    if args.check is not None:
+        # `is not None`, not truthiness: an empty fingerprint must be a usage
+        # error, never a fall-through into the filing sweep below.
+        if args.dry_run:
+            print(f"{DETECTOR}: --dry-run is meaningless with --check (a check "
+                  "writes nothing) — drop one of them", file=sys.stderr)
+            return 2
+        try:
+            return check(args.check)
+        except Exception as exc:  # noqa: BLE001 — the exit-status contract
+            # Exit 2, never 1: an exception is not the answer "the condition is
+            # absent", and exit 1 would be read as checked-and-clear.
+            print(f"{DETECTOR}: check {args.check!r} failed: {exc}",
+                  file=sys.stderr)
+            return 2
     filed = sweep(repo=args.repo, dry_run=args.dry_run)
     mode = "would file" if args.dry_run else "filed"
     print(f"{DETECTOR}: {mode} {filed} finding(s)"

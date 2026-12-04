@@ -21,6 +21,8 @@ sweeps on ``detector IS NOT NULL``.
 """
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -604,3 +606,274 @@ def test_every_row_a_producer_files_is_sweepable(producers_db):
         )
         assert fingerprint.startswith(detector + ":")
         assert source == "detector"
+
+
+# ── tms#159: the per-fingerprint check mode (the sweep's entry point) ──
+#
+# The sweep re-runs a detector for ONE register row and reads the answer off the
+# exit status, so each producer grows a `--check <fingerprint>` mode that re-asks
+# its own rules about that row's `(signal, stable-key)`. These pin the three
+# answers — 0 present, 1 absent, 2 this check cannot answer — because a mode that
+# answered 1 when it meant "I could not run" would report a broken check as a
+# healthy fix.
+
+
+def test_pipeline_health_check_says_present_for_a_live_finding(producers_db,
+                                                               capsys):
+    _book(producers_db, 152, "Oathbringer", is_missing_junctions=1)
+
+    assert pipeline_health.check("pipeline-health:junction-drift:152") == 0
+    assert "152" in capsys.readouterr().out, "the answer must carry evidence"
+
+
+def test_pipeline_health_check_says_absent_once_the_finding_is_gone(
+        producers_db):
+    _book(producers_db, 152, is_missing_junctions=1)
+    assert pipeline_health.check("pipeline-health:junction-drift:152") == 0
+
+    # The fix: the junctions are complete now.
+    _exec(producers_db,
+          "UPDATE v_pipeline_health_book SET is_missing_junctions = 0, "
+          "topics_count = 5 WHERE item_id = 152")
+    producers_db.commit()
+
+    assert pipeline_health.check("pipeline-health:junction-drift:152") == 1
+
+
+def test_pipeline_health_check_says_absent_for_another_books_finding(
+        producers_db):
+    """The narrowing is per stable key: book 152's finding is not 153's."""
+    _book(producers_db, 152, is_missing_junctions=1)
+
+    assert pipeline_health.check("pipeline-health:junction-drift:153") == 1
+
+
+def test_pipeline_health_check_cannot_answer_an_unknown_signal(producers_db):
+    _book(producers_db, 152, is_missing_junctions=1)
+
+    with pytest.raises(ValueError) as excinfo:
+        pipeline_health.check("pipeline-health:no-such-signal:152")
+    assert "no-such-signal" in str(excinfo.value)
+
+
+def test_pipeline_health_check_refuses_another_detectors_fingerprint(
+        producers_db):
+    with pytest.raises(ValueError):
+        pipeline_health.check("distillery-silent-success:empty-mapping:152")
+
+
+def test_pipeline_health_check_mode_exits_2_when_the_check_cannot_run(
+        producers_db, monkeypatch, capsys):
+    """Exit 2, never 1: exit 1 is the answer "the condition is absent".
+
+    Patched at ``fetch`` — the real database seam the check reads through — so
+    the test cannot pass by being unaffected by the failure.
+    """
+    def boom(*args, **kwargs):
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(pipeline_health, "fetch", boom)
+
+    assert pipeline_health.main(
+        ["--check", "pipeline-health:junction-drift:152"]) == 2
+    err = capsys.readouterr().err
+    assert "database is down" in err
+
+
+def test_pipeline_health_check_mode_exits_0_and_1(producers_db):
+    _book(producers_db, 152, is_missing_junctions=1)
+    assert pipeline_health.main(
+        ["--check", "pipeline-health:junction-drift:152"]) == 0
+    assert pipeline_health.main(
+        ["--check", "pipeline-health:junction-drift:999"]) == 1
+
+
+def test_distillery_silent_success_check_says_present_then_absent(producers_db):
+    _run(producers_db, 1, 258, "core-extract",
+         '{"chapter_summaries": [], "best_quotes": []}')
+    assert distillery_silent_success.check(
+        "distillery-silent-success:empty-extraction:258") == 0
+
+    # A later run wrote content: the item is no longer an empty extraction.
+    _run(producers_db, 2, 258, "core-extract",
+         '{"chapter_summaries": ["s"], "best_quotes": ["q"]}',
+         ended_at="2026-05-26T00:10:00+00:00")
+    assert distillery_silent_success.check(
+        "distillery-silent-success:empty-extraction:258") == 1
+
+
+def test_distillery_silent_success_check_cannot_answer_an_unknown_signal(
+        producers_db):
+    with pytest.raises(ValueError):
+        distillery_silent_success.check(
+            "distillery-silent-success:no-such-signal:258")
+
+
+def test_distillery_silent_success_check_mode_exits_2_when_the_check_cannot_run(
+        producers_db, monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise RuntimeError("ledger unreadable")
+
+    monkeypatch.setattr(distillery_silent_success, "fetch", boom)
+
+    assert distillery_silent_success.main(
+        ["--check", "distillery-silent-success:empty-review:9"]) == 2
+    assert "ledger unreadable" in capsys.readouterr().err
+
+
+# ── the inventory: both live ids are declared and invocable ──────
+
+
+def test_both_live_detector_ids_are_declared_in_the_registry():
+    from tms import detectors
+
+    for detector_id in (pipeline_health.DETECTOR,
+                        distillery_silent_success.DETECTOR):
+        declared = detectors.resolve(detector_id)
+        assert declared is not None, (
+            f"{detector_id} files register rows but is not declared, so every "
+            "one of them would sweep as unregistered"
+        )
+        assert declared.owner_repo == "tms"
+        # The declaration must invoke the module that owns the id, with the
+        # fingerprint placeholder the check mode needs.
+        assert f"tms.producers.{declared.id.replace('-', '_')}" in " ".join(
+            declared.command), declared.command
+        assert "{fingerprint}" in declared.command
+
+        argv = detectors.expand(declared, repo="distillery",
+                                fingerprint=f"{detector_id}:a-signal:77")
+        assert argv[0] == "python3"
+        assert "--check" in argv
+        assert argv[-1] == f"{detector_id}:a-signal:77"
+
+
+def test_a_filed_finding_is_swept_through_the_declared_command(producers_db):
+    """The end-to-end shape #159 exists for: filed, verified, then re-checked.
+
+    A producer files the finding; the row is marked verified (the fix is running,
+    #158); the sweep re-runs the *declared command* for it. The command is
+    answered in-process here so no process is spawned — the argument mapping and
+    the exit-status reading are what is under test.
+    """
+    from tms import defect_sweep as ds
+    from tms import detectors
+
+    _book(producers_db, 152, is_missing_junctions=1)
+    pipeline_health.sweep()
+
+    cur = producers_db.cursor()
+    cur.execute(
+        "UPDATE escaped_defects SET merged_at = '2026-11-19T00:00:00+00:00', "
+        "verified_at = '2026-11-20T00:00:00+00:00', "
+        "deployed_sha = 'ccb83dd54e662eed4a2c26f8b6f12d1dd72de91f' "
+        "WHERE detector = 'pipeline-health'")
+    producers_db.commit()
+
+    def runner(argv, timeout, env):
+        # The declared command, answered without a subprocess.
+        assert argv[:3] == ("python3", "-m", "tms.producers.pipeline_health")
+        code = pipeline_health.check(argv[-1])
+        return code, "", ""
+
+    run = ds.sweep(registry=detectors.REGISTRY, runner=runner)
+    assert run.records[0].arm == ds.REGRESSED
+    assert run.records[0].written is True
+
+    # The fix lands: junctions complete, and the re-fix is verified (the writer
+    # that clears regressed_at is #158's, not this sweep's).
+    _exec(producers_db,
+          "UPDATE v_pipeline_health_book SET is_missing_junctions = 0 "
+          "WHERE item_id = 152")
+    cur.execute(
+        "UPDATE escaped_defects SET regressed_at = NULL, regression_count = 1 "
+        "WHERE detector = 'pipeline-health'")
+    producers_db.commit()
+
+    run = ds.sweep(registry=detectors.REGISTRY, runner=runner)
+    assert run.records[0].arm == ds.CLEAR
+    cur.execute("SELECT regressed_at, regression_count FROM escaped_defects "
+                "WHERE detector = 'pipeline-health'")
+    assert cur.fetchone() == (None, 1)
+
+
+# ── review round 1: check mode must never mutate, and must fail closed ──
+
+
+@pytest.mark.parametrize("producer", [pipeline_health,
+                                      distillery_silent_success])
+def test_an_empty_check_argument_does_not_fall_back_to_the_producer_sweep(
+        producers_db, producer):
+    """`--check ''` used to be falsy, so it ran the full MUTATING sweep.
+
+    A check that silently becomes a filing sweep is the worst possible failure
+    for a read-only probe: `tms defect sweep` (and any script wrapping it) would
+    write register rows it never intended to write.
+    """
+    _book(producers_db, 152, is_missing_junctions=1)
+    _run(producers_db, 1, 258, "core-extract",
+         '{"chapter_summaries": [], "best_quotes": []}')
+
+    assert producer.main(["--check", ""]) == 2
+    assert _register(producers_db) == [], "check mode filed a defect"
+
+
+def test_check_mode_rejects_a_dry_run_combination(producers_db, capsys):
+    """A read-only check cannot be 'dry-run'; accepting the flag would imply
+    the check might write, which is the confusion the interface exists to end."""
+    _book(producers_db, 152, is_missing_junctions=1)
+
+    assert pipeline_health.main(
+        ["--check", "pipeline-health:junction-drift:152", "--dry-run"]) == 2
+    assert "dry-run" in capsys.readouterr().err
+    assert _register(producers_db) == []
+
+
+def test_an_empty_upstream_read_is_broken_not_absent(producers_db):
+    """No books at all is not "the finding is gone" — it is nothing observed.
+
+    Absence of evidence may not select the negative claim (ADR-003): answering 1
+    here would tell the sweep a verified fix is holding when the check could not
+    see any data.
+    """
+    assert _exec(producers_db, "SELECT count(*) FROM v_pipeline_health_book"
+                 ).fetchone()[0] == 0
+
+    with pytest.raises(pipeline_health.UpstreamEmpty):
+        pipeline_health.check("pipeline-health:junction-drift:152")
+    assert pipeline_health.main(
+        ["--check", "pipeline-health:junction-drift:152"]) == 2
+
+
+def test_an_empty_ledger_is_broken_not_absent(producers_db):
+    with pytest.raises(distillery_silent_success.UpstreamEmpty):
+        distillery_silent_success.check(
+            "distillery-silent-success:empty-extraction:258")
+    assert distillery_silent_success.main(
+        ["--check", "distillery-silent-success:empty-extraction:258"]) == 2
+
+
+def test_pipeline_health_signals_match_the_signals_its_rules_can_emit():
+    """SIGNALS gates which fingerprints this detector admits.
+
+    If a rule starts emitting a new signal without being added to SIGNALS, every
+    row naming it becomes unanswerable (exit 2) and the detector silently stops
+    covering a shape it files. Source-scan the emitted literals, like the
+    producers' SELECT-column pinning tests.
+    """
+    source = Path(pipeline_health.__file__).read_text()
+    emitted = set(re.findall(r'Finding\(\s*\n\s*"([a-z0-9-]+)"', source))
+    emitted |= set(re.findall(r'Finding\("([a-z0-9-]+)"', source))
+
+    assert emitted, "no Finding(...) signal literals found — the scan drifted"
+    assert emitted <= set(pipeline_health.SIGNALS), (
+        f"rules emit signals SIGNALS does not admit: "
+        f"{sorted(emitted - set(pipeline_health.SIGNALS))}")
+    assert set(pipeline_health.SIGNALS) == emitted, (
+        f"SIGNALS admits signals no rule emits: "
+        f"{sorted(set(pipeline_health.SIGNALS) - emitted)}")
+
+
+def test_distillery_silent_success_signals_are_derived_from_its_rules():
+    assert set(distillery_silent_success.SIGNALS) == {
+        rule.signal for rule in distillery_silent_success.RULES.values()}
