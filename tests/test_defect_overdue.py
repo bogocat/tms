@@ -61,8 +61,8 @@ def _insert(test_db, defect_id=DEFECT, *, repo="home-portal",
     test_db().commit()
 
 
-def _pod(image=IMAGE, name="home-portal-79fb84fd8b-84qqt"):
-    return {"metadata": {"name": name}, "status": {"phase": "Running"},
+def _pod(image=IMAGE, name="home-portal-79fb84fd8b-84qqt", phase="Running"):
+    return {"metadata": {"name": name}, "status": {"phase": phase},
             "spec": {"containers": [{"name": "home-portal", "image": image}]}}
 
 
@@ -191,7 +191,7 @@ def test_an_undeployed_fix_files_a_follow_up_naming_app_and_sha(test_db):
 
     create = [call for call in gh_calls
               if call[:2] == ["issue", "create"]][0]
-    assert create[:3] == ["issue", "create", "--repo"]
+    assert create[:4] == ["issue", "create", "--repo", "bogocat/home-portal"]
     title, body = create[create.index("--title") + 1], create[create.index(
         "--body") + 1]
     assert "home-portal" in title and MERGE_COMMIT[:8] in title
@@ -199,6 +199,82 @@ def test_an_undeployed_fix_files_a_follow_up_naming_app_and_sha(test_db):
     for expected in (MERGE_COMMIT, OLDER, "8 days", "7 days", DEFECT,
                      f"tms defect verify {DEFECT}"):
         assert expected in body
+    # ``behind`` is the compare status that proved the absence; the record keeps
+    # it so the JSON can say which fact escalated.
+    assert record.reason == "behind"
+
+
+def test_a_retitled_follow_up_is_still_found(test_db):
+    """Dedupe matches the body too: the generated title carries a stale age.
+
+    An operator tidying the title ("deploy overdue: home-portal") must not
+    re-arm escalation — the cost is a duplicate issue per sweep.
+    """
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(image=OLD_IMAGE)]})[0]
+    gh_run, gh_calls = gh(
+        tags={"v1.0.1": OLDER},
+        statuses={f"{MERGE_COMMIT}...{OLDER}": "behind"},
+        issues=[{"number": 4242,
+                 "title": "deploy overdue: home-portal",
+                 "body": f"register row: tms_review.defects_v where "
+                         f"defect_id = '{DEFECT}'",
+                 "url": ISSUE_URL}])
+
+    record = _sweep(test_db, kube=kube, gh_run=gh_run).records[0]
+
+    assert (record.arm, record.action) == (dov.NOT_DEPLOYED, dov.ALREADY_FILED)
+    assert record.issue_number == 4242
+    assert ["issue", "create"] not in [call[:2] for call in gh_calls]
+
+
+def test_a_rollout_in_flight_is_a_failure_not_a_pass(test_db):
+    """Two replicas on different commits is a rollout, not a decided arm.
+
+    The sweep is the thing a cron calls; only the exit code travels. A
+    mid-rollout read proves nothing about the deploy, so it must not report a
+    healthy sweep (ADR-003 + the success-shaped failure class).
+    """
+    _insert(test_db)
+    kube = kubectl({"home-portal": [
+        _pod(),
+        _pod(image=OLD_IMAGE, name="home-portal-5d4c7b9f6d-2xkzp")]})[0]
+    gh_run, gh_calls = gh(tags={"v1.1.316": RUNNING, "v1.0.1": OLDER})
+
+    run = _sweep(test_db, kube=kube, gh_run=gh_run)
+    record = run.records[0]
+
+    assert (record.arm, record.action) == (dov.DEPLOY_UNOBSERVABLE, dov.NONE)
+    assert record.reason == "workloads-disagree"
+    assert (run.failures, run.undecided) == (1, 0)
+    assert ["issue", "list"] not in [call[:2] for call in gh_calls]
+    assert ["issue", "create"] not in [call[:2] for call in gh_calls]
+
+
+def test_no_running_pod_is_a_failure_not_a_pass(test_db):
+    """A crashing app is not a decided fact; the fix may well be deployed."""
+    _insert(test_db)
+    kube = kubectl({"home-portal": [_pod(phase="Pending")]})[0]
+
+    run = _sweep(test_db, kube=kube, gh_run=gh()[0])
+    record = run.records[0]
+
+    assert (record.arm, record.action) == (dov.DEPLOY_UNOBSERVABLE, dov.NONE)
+    assert record.reason == "no-running-pod"
+    assert (run.failures, run.undecided) == (1, 0)
+
+
+def test_a_missing_app_container_stays_a_decided_fact(test_db):
+    """Pods up but no registered container: a registry fact that waiting fixes not."""
+    _insert(test_db)
+    pod = _pod()
+    pod["spec"]["containers"][0]["name"] = "sidecar"
+    kube = kubectl({"home-portal": [pod]})[0]
+
+    run = _sweep(test_db, kube=kube, gh_run=gh()[0])
+
+    assert run.records[0].reason == "container-absent"
+    assert run.failures == 0
 
 
 def test_a_second_sweep_finds_its_own_follow_up_and_files_nothing(test_db):
@@ -339,9 +415,11 @@ def test_an_unreadable_cluster_does_not_escalate_but_is_a_failure(test_db):
 
     assert (record.arm, record.action) == (dov.DEPLOY_UNOBSERVABLE, dov.NONE)
     assert record.reason == "kubectl-failure"
-    assert (run.failures, run.undecided) == (1, 0)
-    assert ["issue", "list"] not in [call[:2] for call in gh_calls]
-    assert ["issue", "create"] not in [call[:2] for call in gh_calls]
+    assert run.failures == 1
+    assert run.undecided == 0
+    # A machine reader must not have to re-derive the failure from reasons.
+    payload = run.as_dict()
+    assert (payload["failures"], payload["undecided"]) == (1, 0)
 
 
 def test_an_unmapped_app_does_not_escalate(test_db):

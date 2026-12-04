@@ -190,11 +190,14 @@ naming the app, the expected commit and the running one.
 |---|---|---|
 | `within-window` | merged less than N days ago | none — no cluster read |
 | `not-deployed` | running commit provably predates the merge | files / `already-filed` / `would-file` / `dedupe-unchecked` |
-| `deploy-unobservable` | the cluster proved nothing | none — unreadable is not failed (a `kubectl-failure`/`gh-failure` reason exits 1; a permanent absence does not) |
+| `deploy-unobservable` | the cluster proved nothing | none — unreadable is not failed (an outage or a rollout in flight — `kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`, `workloads-disagree` — exits 1; a permanent absence does not) |
 | `deploy-observed` | the fix *is* running, the row is unstamped | none — the verifier's write converges it, not this sweep |
 
 No database column is written: the defect id in the follow-up's title is the
-dedupe key, so a second run finds its own issue and files nothing. The dedupe
+dedupe key, so a second run finds its own issue and files nothing. The id is
+matched in the title **or the body** — the generated title carries a
+`merged 8d ago` age, and an operator tidying it must not re-arm escalation into
+a duplicate per sweep. The dedupe
 read has three outcomes — found, proven absent, and **could not check** (a gh
 failure, an unparseable list, or a scan that returned its full 1000-issue page).
 "Could not check" is `action=dedupe-unchecked`, exit `1` and **nothing filed**:
