@@ -337,15 +337,18 @@ caught inside a sprint.
 |---|---|---|
 | `within-window` | merged less than N days ago | none — no cluster read at all |
 | `not-deployed` | past the window, running commit provably predates the merge | files (or `already-filed` / `would-file` / `dedupe-unchecked`) |
-| `deploy-unobservable` | past the window, the cluster proved nothing | none — an unreadable deployment is not a failed one, though a `kubectl-failure`/`gh-failure` reason exits 1 |
+| `deploy-unobservable` | past the window, the cluster proved nothing | none — an unreadable deployment is not a failed one, though an outage or a rollout in flight (`kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`, `workloads-disagree`) exits 1 |
 | `deploy-observed` | what runs *does* contain the merge, but the row is unstamped | none — the verifier's write converges it, not this sweep; reported so a stalled verifier cannot hide here |
 | `merge-unresolved` / `containment-unproven` | undecided (includes `diverged`) | none — exit 1 |
 
 The follow-up names the app, the expected (merged) commit and the running one,
-and carries the defect id in its title. That id **is** the dedupe key: the sweep
-writes no database column at all (AC4: only `deployed_sha`/`verified_at` may
-move, and those belong to the verifier), so a second run finds its own issue by
-listing the app repo's issues and files nothing.
+and carries the defect id in its title and body. That id **is** the dedupe key:
+the sweep writes no database column at all (AC4: only
+`deployed_sha`/`verified_at` may move, and those belong to the verifier), so a
+second run finds its own issue by listing the app repo's issues and files
+nothing. The id is matched in the title **or the body**: the generated title
+carries a `merged 8d ago` age, so an operator tidying it (the obvious edit) would
+otherwise silently re-arm escalation and earn a duplicate issue per sweep.
 
 The dedupe read has **three** outcomes — found, proven absent, and **could not
 check** (a gh failure, an unparseable list, or a scan that came back as its full
@@ -365,9 +368,12 @@ tms defect overdue [--window-days N] [--dry-run] [--json]
 ```
 
 Exit `0` = every visited row decided, `1` = an undecided arm, a failed filing, an
-unchecked dedupe, or a transient read failure (`kubectl-failure`/`gh-failure` —
-silence from the filer or the cluster must not read as "nothing was overdue"),
-`2` = usage/validation/DB error.
+unchecked dedupe, or a read that proved nothing and can change on a later read
+(`kubectl-failure`, `gh-failure`, `repo-unreadable`, `no-running-pod`,
+`workloads-disagree` — silence from the filer or the cluster must not read as
+"nothing was overdue"), `2` = usage/validation/DB error. `--json` carries
+`failures` and `undecided` as well as the per-arm/per-action counts, so a cron
+consumer does not have to re-derive the exit status from per-record reasons.
 
 ## Adding a producer
 
