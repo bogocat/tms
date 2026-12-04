@@ -67,10 +67,14 @@ Exit status
 Exit `0` means every visited row got a *decided* arm; it does not mean anything
 was verified (a register whose only merged row has no detector prints
 ``no-detector`` and exits 0 forever, and that is honest — the counts line is the
-report). Exit `1` is an undecided arm **or** a transient read failure
-(``kubectl-failure``/``gh-failure``): an outage must not be success-shaped. A
-permanent absence (``no-deployment-registered``, ``moving-tag``,
-``tag-unresolved``) is a decided fact about an app and stays `0`.
+report). Exit `1` is an undecided arm **or** a reason that proved nothing and can
+change on a later read (``UNDECIDED_REASONS``: ``kubectl-failure``,
+``gh-failure``, ``repo-unreadable``, ``no-running-pod``, ``workloads-disagree``):
+an outage or a rollout in flight must not be success-shaped. A permanent fact
+about an app — ``no-deployment-registered``, ``moving-tag``,
+``tag-unresolved``, and ``container-absent`` (pods are up but none runs the
+registered container, so the *registry entry* is wrong rather than a rollout) —
+is decided and stays `0`.
 
 The single write
 ----------------
@@ -152,6 +156,24 @@ MERGE_CONTAINMENT_UNPROVEN = "merge-containment-unproven"
 #: register exists to prevent. Read from the reason, not the arm: ``unmapped``
 #: and ``moving-tag`` are also unobservable and must stay non-failures.
 TRANSIENT_REASONS = _deploy.TRANSIENT_REASONS
+
+#: Reasons a ``deploy-unobservable`` row is **undecided** rather than a decided
+#: fact about the app. Two shapes beyond the tooling outages above:
+#:
+#: * ``no-running-pod`` — the app is down or a rollout is between pods, which is
+#:   exactly the state a crashing app has while its fix may well be deployed;
+#: * ``workloads-disagree`` — two replicas serving different commits *is* a
+#:   rollout in flight; a later read resolves it.
+#:
+#: ``container-absent`` is deliberately **not** here. Pods are up but none runs
+#: the container the registry names, so the registry entry — not a rollout — is
+#: what is wrong (``defect_deploy`` says so); no amount of waiting changes that
+#: read, and counting it as an outage would make a permanent config bug look
+#: like a cluster incident forever.
+UNDECIDED_REASONS = TRANSIENT_REASONS | frozenset({
+    _deploy.NO_RUNNING_POD,
+    _deploy.WORKLOADS_DISAGREE,
+})
 
 NO_FIX_PR = "merged-with-no-fix-pr"
 
@@ -243,15 +265,17 @@ class VerifyRecord:
 
     @property
     def infra_failure(self):
-        """True when the read failed for a transient reason (an outage).
+        """True when the read proved nothing a later read would not.
 
-        The *arm* cannot carry this: ``unmapped`` and ``moving-tag`` are also
-        ``deploy-unobservable`` and are permanent, benign facts about an app.
-        Only the reason separates "kubectl is down" from "this app has no
-        deployment", so the exit status reads the reason.
+        Read from the **reason**, not the arm: ``unmapped``, ``moving-tag`` and
+        ``container-absent`` are also unobservable and are permanent facts about
+        an app, while a gh outage can land on ``merge-unresolved`` or
+        ``containment-unproven`` just as easily as on ``deploy-unobservable``.
+        Only the reason separates "the tooling or a rollout could not answer"
+        (:data:`UNDECIDED_REASONS`) from "this app has no deployment", and an
+        outage must be counted wherever it landed.
         """
-        return (self.arm == DEPLOY_UNOBSERVABLE
-                and self.reason in TRANSIENT_REASONS)
+        return self.reason in UNDECIDED_REASONS
 
 
 @dataclass(frozen=True)
@@ -273,7 +297,8 @@ class VerifyRun:
 
     @property
     def failures(self):
-        """Rows whose read failed for a transient reason (kubectl/gh outage)."""
+        """Rows whose read proved nothing a later read would not (an outage or a
+        rollout in flight) — see :data:`UNDECIDED_REASONS`."""
         return sum(1 for record in self.records if record.infra_failure)
 
     def as_dict(self):
@@ -301,6 +326,27 @@ def _iso(value):
     return str(value)
 
 
+def _compare_status(repo, merge_commit, running_sha, runner):
+    """``(status, outage)`` — the compare answer, or the reason it is missing.
+
+    ``_merge._gh_json`` collapses a failed call and a payload without a status
+    into ``None``, which is right for the merge fact but wrong here: a gh outage
+    must be counted as one (``gh-failure``), not reported as a status this
+    module does not read (``compare-unproven``).
+    """
+    argv = ["api", f"repos/{_merge._gh_slug(repo)}/compare/"
+                     f"{merge_commit}...{running_sha}"]
+    returncode, stdout, _stderr = runner(argv)
+    if returncode != 0:
+        return None, _deploy.GH_FAILURE
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, ValueError):
+        return None, None
+    status = payload.get("status") if isinstance(payload, dict) else None
+    return status, None
+
+
 def containment(repo, merge_commit, running_sha, *, runner=None):
     """``(state, reason)`` for the compare API's answer about what is running.
 
@@ -308,18 +354,18 @@ def containment(repo, merge_commit, running_sha, *, runner=None):
     (``ahead``/``identical``, or the same sha outright); ``(DOES_NOT_CONTAIN,
     "behind")`` only when the running commit provably **predates** it;
     ``(CONTAINMENT_UNPROVEN, reason)`` for everything else — including
-    ``diverged``, which proves non-ancestry but not non-deployment.
+    ``diverged``, which proves non-ancestry but not non-deployment, and
+    ``gh-failure``, which proves nothing at all.
 
     The reason is returned with the decided answers too, so a ``not-deployed``
     row records *which* status proved it and part 3 never has to re-ask gh.
     """
     if merge_commit == running_sha:
         return CONTAINS, "identical"
-    payload = _merge._gh_json(
-        runner or _merge._run_gh,
-        ["api", f"repos/{_merge._gh_slug(repo)}/compare/"
-                f"{merge_commit}...{running_sha}"])
-    status = (payload or {}).get("status")
+    status, outage = _compare_status(repo, merge_commit, running_sha,
+                                     runner or _merge._run_gh)
+    if outage:
+        return CONTAINMENT_UNPROVEN, outage
     if status in _merge.CONTAINING_STATUSES:
         return CONTAINS, status
     if status == NOT_CONTAINING_STATUS:
@@ -327,21 +373,6 @@ def containment(repo, merge_commit, running_sha, *, runner=None):
     if status == DIVERGED_STATUS:
         return CONTAINMENT_UNPROVEN, DIVERGED_STATUS
     return CONTAINMENT_UNPROVEN, COMPARE_UNPROVEN
-
-
-def contains_merge(repo, merge_commit, running_sha, *, runner=None):
-    """``True`` / ``False`` when the compare API decides, ``None`` when not.
-
-    A convenience over :func:`containment` for callers that only need the
-    three-way answer; the reason is what the register records.
-    """
-    state, _reason = containment(repo, merge_commit, running_sha,
-                                 runner=runner)
-    if state == CONTAINS:
-        return True
-    if state == DOES_NOT_CONTAIN:
-        return False
-    return None
 
 
 def _read_row(defect_id):
@@ -489,11 +520,14 @@ def _build_parser():
                     "other column; status stays derived. Arms: "
                     + ", ".join(ARMS) + ".",
         epilog="Exit 0 = every visited row got a decided arm; 1 = an undecided "
-               "arm (merge-unresolved / containment-unproven — nothing "
-               "written) or a transient read failure (kubectl-failure / "
-               "gh-failure — an outage must not be success-shaped); "
+               "arm (merge-unresolved / containment-unproven / "
+               "compare-unproven) or a read that proved nothing and can change "
+               "on a later read (kubectl-failure / gh-failure / "
+               "repo-unreadable / no-running-pod / workloads-disagree — an "
+               "outage or a rollout in flight must not be success-shaped); "
                "2 = usage, validation or database error. Exit 0 is not "
-               "progress: a no-detector row is decided forever.",
+               "progress: a no-detector row is decided forever, and "
+               "container-absent is a registry fact, not a rollout.",
     )
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("defect_id", nargs="?", default=None,

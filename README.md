@@ -153,18 +153,23 @@ runs the fix.
 | `not-deployed` | the running commit provably predates the merge (`behind`) | none — stays `fixed` |
 | `no-merge` | `merged_at IS NULL` | none — the merge writer owns the row |
 | `no-detector` | `detector IS NULL`, so 008 forbids `verified_at` | none (no reads) |
-| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down) | none |
+| `deploy-unobservable` | the cluster read proved nothing (unmapped app, moving tag, kubectl down, no running pod, split replicas, container absent) | none |
 | `merge-unresolved` | the PR's merge event cannot be re-read | none |
-| `containment-unproven` | the compare API decided neither way (`diverged` included) | none |
+| `containment-unproven` | the compare API decided neither way (`diverged` included) or the compare call failed | none |
 
 `deployed_sha` and `verified_at` are written together, and migration 011 makes
 that a schema constraint (`verified_at IS NOT NULL ⇒ deployed_sha IS NOT NULL`):
 a verification without the sha that proves it is an unsupported assertion. Exit
 `0` = every visited row got a decided arm (not "something was verified" — a
 row with no detector is decided forever); `1` = an undecided arm
-(`merge-unresolved`/`containment-unproven`) **or** a transient read failure
-(`kubectl-failure`/`gh-failure`), because an outage must not be success-shaped;
-`2` = usage/validation/DB error. Status stays derived: a verified row reads
+(`merge-unresolved`/`containment-unproven`/`compare-unproven`) **or** a read
+that proved nothing and can change on a later read (`kubectl-failure`,
+`gh-failure`, `repo-unreadable`, `no-running-pod`, `workloads-disagree`),
+because an outage or a rollout in flight must not be success-shaped; `2` =
+usage/validation/DB error. A permanent fact about an app
+(`no-deployment-registered`, `moving-tag`, `tag-unresolved`, `container-absent`
+— pods up but not running the registered container, so the registry entry is
+wrong, not a rollout) stays `0`. Status stays derived: a verified row reads
 `verified` in `defects_v` because `verified_at` moved.
 
 ### tms defect record-merge — the merge fact (tms#168)
