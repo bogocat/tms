@@ -1,11 +1,13 @@
-"""The sweep's write against real postgres (tms#159 part 3).
+"""The sweep's write against real postgres (tms#159 part 6).
 
 The sqlite shim proves the arms; it cannot prove the four things only postgres
 can:
 
 * the guarded ``UPDATE … RETURNING`` that matches **zero** rows — the second
   night's sweep, where a bare "UPDATE 0" postgres would happily report success
-  and the record would claim a stamp it never made;
+  and the record would claim a stamp it never made — including the
+  ``verified_at = <the value read>`` predicate that makes a stale candidate lose
+  to a re-verification;
 * that ``regression_count = regression_count + 1`` really moves **one** column
   while ``recurrence_count`` and ``last_seen_at`` stay exactly as they were (the
   issue's AC1: a regression is not a recurrence);
@@ -169,8 +171,40 @@ def test_a_second_night_matches_no_row_and_double_counts_nothing(sweep_db):
 
     # And the guarded statement itself refuses a second stamp: postgres would
     # report a bare `UPDATE 0` as success, which is the silent shape this pins.
-    assert ds._stamp_regression(ID_FIRES, "2026-12-01T00:00:00+00:00") is False
+    assert ds._stamp_regression(ID_FIRES, "2026-12-01T00:00:00+00:00",
+                                VERIFIED) is False
     assert _facts(service, db, ID_FIRES) == first
+
+
+@INTEGRATION
+def test_a_re_verified_row_cannot_be_stamped_by_a_stale_candidate(sweep_db):
+    """The ``verified_at = <value read>`` predicate, on real postgres.
+
+    A sweep that read the row, then lost the race to a *re-verification*, still
+    holds a candidate. Pinning the value it read means its write matches no row —
+    the earlier shape (``verified_at IS NOT NULL``) would have stamped a
+    regression over a fact that had already moved.
+    """
+    from tms import defect_sweep as ds
+
+    service, db = sweep_db
+    _insert(service, db, ID_FIRES, FP_FIRES)
+    read_verified_at = VERIFIED
+
+    # A later verification lands between the read and the write.
+    _psql(service, "-c",
+          "UPDATE tms_review.escaped_defects"
+          "   SET verified_at = '2026-11-25T00:00:00+00'"
+          f" WHERE defect_id = '{ID_FIRES}'", dbname=db)
+
+    assert ds._stamp_regression(ID_FIRES, "2026-12-01T00:00:00+00:00",
+                                read_verified_at) is False
+    assert _facts(service, db, ID_FIRES) == [
+        ("<null>", "0", "3", "2026-11-01 00:00:00+00", "verified")]
+
+    # The value that is actually in the row does match.
+    assert ds._stamp_regression(ID_FIRES, "2026-12-01T00:00:00+00:00",
+                                "2026-11-25 00:00:00+00") is True
 
 
 @INTEGRATION
