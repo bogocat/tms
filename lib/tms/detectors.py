@@ -33,8 +33,28 @@ way (`check-deploy-drift.sh` exits non-zero when drift is found). A contract
 that said "0 = fine" would make every adapter invert a boolean and get it wrong
 once.
 
+**The trap that contract sets for Python detectors.** An uncaught Python
+exception exits `1`, and `1` here means "the defect is gone" — so a traceback, an
+`ImportError` under cron, or a `KeyError` in a rule would be read as a healthy
+fix. Every Python detector must therefore catch its own failures and answer `2`:
+
+::
+
+    try:
+        ...the check...
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(2)
+
+`1` is only ever a definitive negative answer from a check that ran to
+completion. Both live detectors in ``tms/producers`` do this, and
+``test_*_check_mode_exits_2_when_the_check_cannot_run`` pins it.
+
 Nothing here touches a database, a clock or a cluster. This module decides one
-thing — what a check answered — and the sweep decides what that answer means.
+thing — what a check answered — and the sweep decides what that answer means. A
+check's captured output is decoded with ``errors="replace"`` and its stdin is
+``/dev/null``: a detector that emits a stray byte, or waits on a terminal, must
+not be able to take the nightly sweep down with it.
 
 Why the argv is a template, not a command line
 ----------------------------------------------
@@ -443,10 +463,21 @@ def _environment(enviro=None):
 
 
 def _run(argv, timeout, env):
-    """Default runner: argv, no shell, captured output, bounded by ``timeout``."""
+    """Default runner: argv, no shell, captured output, bounded by ``timeout``.
+
+    Three deliberate details:
+
+    * ``errors="replace"`` — a check's stdout is bytes, and a detector that emits
+      invalid UTF-8 (a binary artifact in a message, a truncated traceback) must
+      not raise ``UnicodeDecodeError`` out of the module and kill the sweep.
+    * ``stdin=subprocess.DEVNULL`` — under cron the inherited stdin is
+      /dev/null anyway, but an interactive `tms defect sweep` would hand a check
+      the operator's terminal, and a check that reads stdin would hold the run.
+    * ``check=False`` — a failing check is an answer, not an exception.
+    """
     completed = subprocess.run(  # noqa: S603 — argv tuple, never a shell
-        list(argv), capture_output=True, text=True, timeout=timeout, env=env,
-        check=False,
+        list(argv), capture_output=True, text=True, errors="replace",
+        timeout=timeout, env=env, stdin=subprocess.DEVNULL, check=False,
     )
     return completed.returncode, completed.stdout, completed.stderr
 

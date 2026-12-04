@@ -159,3 +159,81 @@ def test_the_declared_timeout_reaches_the_runner():
     d.run_detector(_detector(["check", "{key}"], timeout=7),
                    repo="r", fingerprint=FP, runner=_runner(0, calls=calls))
     assert calls[0]["timeout"] == 7
+
+
+# ── review round 1: the REAL default runner ──────────────────────
+#
+# Every test above injects a runner, which means none of them exercised
+# `_run` — the process boundary that a nightly cron actually depends on. A
+# check's bytes, a missing binary, a hang and a non-zero exit are exactly the
+# cases that must not take the whole sweep down with them, so these spawn real
+# processes (no database, no network) and read the contract off the result.
+
+
+def _sh(script):
+    return ("/bin/sh", "-c", script)
+
+
+def _real(detector, **kwargs):
+    kwargs.setdefault("repo", "r")
+    kwargs.setdefault("fingerprint", FP)
+    kwargs.setdefault("env", {"PATH": "/usr/bin:/bin"})
+    return d.run_detector(detector, **kwargs)
+
+
+def test_the_default_runner_replaces_undecodable_output_instead_of_dying():
+    """A check's output is bytes; 0xFF is not UTF-8 and must not raise."""
+    result = _real(_detector(_sh(r"printf '\377\376 ok'")))
+
+    assert result.result == d.PRESENT
+    assert "ok" in result.stdout
+    assert "\ufffd" in result.stdout, "undecodable bytes are replaced, not dropped"
+
+
+def test_the_default_runner_reports_a_missing_command_as_broken():
+    result = _real(_detector(("/nonexistent/tms-check",)))
+
+    assert (result.result, result.reason) == (d.BROKEN, d.REASON_SPAWN_FAILURE)
+    assert result.exit_code is None
+
+
+def test_the_default_runner_times_out_as_broken():
+    result = _real(_detector(_sh("sleep 5"), timeout=1))
+
+    assert (result.result, result.reason) == (d.BROKEN, d.REASON_TIMEOUT)
+
+
+def test_the_default_runner_does_not_raise_on_a_non_zero_exit():
+    """check=False: a failing check is an answer, not an exception."""
+    result = _real(_detector(_sh("exit 3")))
+
+    assert (result.result, result.reason, result.exit_code) == (
+        d.BROKEN, "exit-3", 3)
+
+
+def test_the_default_runner_passes_the_expanded_argv_and_the_environment():
+    detector = _detector((
+        "/bin/sh", "-c",
+        'printf "%s|%s|%s" "$1" "$TMS_TEST_MARKER" "$PYTHONPATH"', "sh",
+        "{key}"))
+    env = {"PATH": "/usr/bin:/bin", "TMS_TEST_MARKER": "from-caller"}
+
+    result = _real(detector, env=env)
+
+    key, marker, pythonpath = result.stdout.split("|")
+    assert key == "152"
+    assert marker == "from-caller"
+    assert pythonpath.split(os.pathsep)[0] == d.lib_root()
+
+
+def test_the_default_runner_gives_the_child_an_empty_stdin():
+    """With DEVNULL, a child that reads stdin sees EOF instead of blocking.
+
+    Under cron the inherited stdin is /dev/null anyway, but an interactive
+    `tms defect sweep` would hand a check the operator's terminal — and a check
+    that waits on stdin would hold the nightly run open until it returns.
+    """
+    result = _real(_detector(_sh('read -r line; echo "got:[$line]"')))
+
+    assert result.result == d.PRESENT
+    assert "got:[]" in result.stdout
