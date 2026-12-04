@@ -80,9 +80,10 @@ def test_an_undeclared_placeholder_is_refused_at_declaration_time():
 
 
 def test_literal_braces_survive_expansion():
+    """`{{` / `}}` are real escapes: they restore ONE literal brace each."""
     detector = _detector(["check", "--fmt={{json}}", "{key}"])
     assert d.expand(detector, repo="r", fingerprint=FP) == (
-        "check", "--fmt={{json}}", "152")
+        "check", "--fmt={json}", "152")
     assert d.placeholders_in("--fmt={{json}}") == ()
 
 
@@ -128,3 +129,82 @@ def test_every_registered_argv_uses_only_declared_placeholders():
         for chunk in detector.command:
             for placeholder in d.placeholders_in(chunk):
                 assert placeholder in d.PLACEHOLDERS, (detector.id, placeholder)
+
+
+# ── review round 1: the scanner must not be bypassable ───────────
+#
+# The first implementation used a regex with lookarounds for `{{`/`}}`, and a
+# *neighbouring* brace defeated it: `{fingerpint}}` and `{"id":{key}}` both
+# passed validation with the placeholder text left in the argv. A check handed
+# a literal `{fingerpint}` answers "absent" for the wrong reason, which is the
+# silent pass this whole track exists to remove. The scanner is now a single
+# left-to-right tokenizer: `{{`/`}}` are escapes, `{name}` is a placeholder, and
+# any other brace is refused.
+
+
+@pytest.mark.parametrize("chunk", [
+    "{fingerpint}}",              # a typo with a trailing brace
+    "--json={\"id\":{key}}",       # nested braces in a JSON literal
+    "{key",                       # unbalanced open
+    "key}",                       # stray close
+    "{}",                         # empty placeholder
+    "{key}{",                     # trailing unbalanced open
+])
+def test_a_malformed_or_undeclared_brace_is_refused(chunk):
+    with pytest.raises(ValueError):
+        _detector(["check", chunk])
+
+
+def test_the_empty_placeholder_says_how_to_write_literal_braces():
+    with pytest.raises(ValueError) as excinfo:
+        _detector(["check", "{}"])
+    message = str(excinfo.value)
+    assert "empty" in message
+    assert "{{" in message, "the error must show the escape for literal braces"
+
+
+def test_adjacent_braces_cannot_smuggle_a_placeholder_into_the_argv():
+    """`{fingerpint}}` must never reach the child as an unexpanded literal."""
+    with pytest.raises(ValueError) as excinfo:
+        _detector(["check", "{fingerpint}}"])
+    assert "fingerpint" in str(excinfo.value)
+
+
+def test_escaped_braces_are_real_escapes_that_expand_to_one_brace_each():
+    detector = _detector(["check", "--json={{\"id\":{key}}}", "{key}"])
+    assert d.expand(detector, repo="r", fingerprint=FP) == (
+        "check", "--json={\"id\":152}", "152")
+    assert d.placeholders_in("--json={{\"id\":{key}}}") == ("key",)
+
+
+def test_a_brace_inside_a_placeholder_name_is_refused():
+    with pytest.raises(ValueError):
+        _detector(["check", "{ke{y}"])
+
+
+# ── review round 1: the boundaries the contract depends on ───────
+
+
+@pytest.mark.parametrize("repo", ["", "   ", None, 7])
+def test_expand_refuses_a_blank_or_non_string_repo(repo):
+    detector = _detector(["check", "{repo}"])
+    with pytest.raises(ValueError):
+        d.expand(detector, repo=repo, fingerprint=FP)
+
+
+def test_a_bool_is_not_a_valid_timeout():
+    """`isinstance(True, int)` is True — a bool timeout must not slip through."""
+    with pytest.raises(ValueError):
+        _detector(["check"], timeout=True)
+
+
+def test_declaring_the_same_equal_detector_twice_is_idempotent():
+    registry = {}
+    first = _detector(["check"], detector_id="equal")
+    d.register(first, registry=registry)
+    # A module reload re-runs the declaration with an equal (not identical)
+    # object; that must not be an error, or importing twice fails.
+    again = _detector(["check"], detector_id="equal")
+    assert again is not first and again == first
+    assert d.register(again, registry=registry) is again
+    assert registry["equal"] is again

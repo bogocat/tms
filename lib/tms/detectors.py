@@ -31,12 +31,35 @@ Any other ``{...}`` is refused **when the Detector is declared**, not when it is
 run: a typo'd ``{fingerpint}`` left in an argv hands the check the literal string
 and lets it answer "absent" for the wrong reason — a silent pass, which is the
 `unsupported-assertion` shape this register exists to kill. Literal braces are
-written ``{{`` / ``}}`` and are left alone.
+written ``{{`` / ``}}`` and expand to exactly one brace each.
+
+The scan is a single left-to-right tokenizer, not a regex over the whole chunk.
+The first implementation used lookarounds, and a *neighbouring* brace defeated
+them: ``{fingerpint}}`` and ``--json={"id":{key}}`` both passed validation with
+the placeholder text still in the argv. A scanner that a nearby character can
+switch off is not a check.
 
 The fingerprint is the only identity a check is given, which is why intake
 (`tms/defects.py`) refuses a detector-shaped fingerprint that does not begin with
 its own detector id: a check that cannot be told which bug to re-test will be
 skipped forever.
+
+Adding a detector to the inventory
+----------------------------------
+
+The inventory is the declaration block at the bottom of this module: one
+``register(Detector(...))`` entry per id, and the command it names must honour
+the exit-status contract. An id is *declared* only when both hold:
+
+* **it is in :data:`REGISTRY`.** A register row naming an id that is declared
+  nowhere sweeps as ``unregistered``: nothing is run, nothing is written, and no
+  defect is filed against the detector — there is no command to blame. That is
+  honest, but it means the row's coverage is zero, so the sweep prints the count
+  every run rather than letting it read as a pass.
+* **the command implements the contract**, including exit `2` for "I could not
+  answer". See the authoring skeleton in the module for what that means for a
+  Python detector: an uncaught exception exits `1`, which the contract reads as
+  a definitive "the defect is gone".
 
 An empty registry is a state, not a stub
 ----------------------------------------
@@ -63,7 +86,10 @@ PLACEHOLDERS = frozenset({"detector", "repo", "signal", "key", "fingerprint"})
 DEFAULT_TIMEOUT = 120
 
 _DETECTOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_PLACEHOLDER_RE = re.compile(r"(?<!\{)\{(?!\{)([^{}]*)\}(?!\})")
+
+#: Token kinds produced by :func:`_tokens`.
+_TEXT = "text"
+_PLACEHOLDER = "placeholder"
 
 
 # ── declaration ─────────────────────────────────────────────────
@@ -111,7 +137,10 @@ class Detector:
             raise ValueError(
                 f"detector {self.id!r} must name an owner_repo — a broken check "
                 "is filed as a defect in the repo that owns the detector")
-        if not isinstance(self.timeout, int) or self.timeout <= 0:
+        # `isinstance(True, int)` is True, so a bool would pass a bare int check
+        # and reach subprocess as a 1-second timeout nobody declared.
+        if (isinstance(self.timeout, bool)
+                or not isinstance(self.timeout, int) or self.timeout <= 0):
             raise ValueError(
                 f"detector {self.id!r} timeout must be a positive int (seconds), "
                 f"got {self.timeout!r}")
@@ -136,8 +165,67 @@ REGISTRY = {}
 
 
 def placeholders_in(chunk):
-    """Placeholder names in one argv element, ignoring escaped literal braces."""
-    return tuple(_PLACEHOLDER_RE.findall(chunk))
+    """Placeholder names in one argv element. Raises ``ValueError`` on a stray brace.
+
+    Tokenised left to right (:func:`_tokens`): ``{{`` and ``}}`` are escapes and
+    contribute no name, ``{name}`` is a placeholder, and any other brace is a
+    declaration error. That is what makes ``{fingerpint}}`` and
+    ``--json={"id":{key}}`` fail instead of sneaking an unexpanded literal past
+    the scan.
+    """
+    return tuple(value for kind, value in _tokens(chunk)
+                 if kind == _PLACEHOLDER)
+
+
+def _tokens(chunk):
+    """One argv element as (kind, value) pairs: text, placeholder, or nothing else.
+
+    ``{{`` → literal ``{``, ``}}`` → literal ``}``, ``{name}`` → placeholder,
+    every other ``{``/``}`` → ``ValueError``. A scanner whose verdict a
+    neighbouring character can change is not a scanner.
+    """
+    tokens = []
+    index, length = 0, len(chunk)
+    while index < length:
+        char = chunk[index]
+        if char == "{":
+            if chunk.startswith("{{", index):
+                tokens.append((_TEXT, "{"))
+                index += 2
+                continue
+            close = chunk.find("}", index + 1)
+            name = chunk[index + 1:close] if close != -1 else ""
+            if close == -1:
+                raise ValueError(
+                    f"unbalanced '{{' in {chunk!r} — write a literal brace as "
+                    "'{{{{' and a placeholder as '{name}'")
+            if "{" in name:
+                raise ValueError(
+                    f"nested '{{' inside the placeholder {name!r} in {chunk!r} "
+                    "— a placeholder is one '{name}'; write literal braces as "
+                    "'{{{{' and '}}}}'")
+            if not name:
+                raise ValueError(
+                    f"empty placeholder '{{}}' in {chunk!r} — a placeholder needs "
+                    f"a name ({', '.join(sorted(PLACEHOLDERS))}); write literal "
+                    "braces as '{{{{' and '}}}}'")
+            tokens.append((_PLACEHOLDER, name))
+            index = close + 1
+            continue
+        if char == "}":
+            if chunk.startswith("}}", index):
+                tokens.append((_TEXT, "}"))
+                index += 2
+                continue
+            raise ValueError(
+                f"unbalanced '}}' in {chunk!r} — write a literal brace as "
+                "'}}}}'")
+        stop = min([position for position in (chunk.find("{", index),
+                                              chunk.find("}", index))
+                    if position != -1] or [length])
+        tokens.append((_TEXT, chunk[index:stop]))
+        index = stop
+    return tokens
 
 
 def lib_root():
@@ -175,6 +263,11 @@ def split_fingerprint(fingerprint, detector_id=None):
 
 def expand(detector, *, repo, fingerprint):
     """The argv for one invocation: declared literals + placeholders, no shell."""
+    if not isinstance(repo, str) or not repo.strip():
+        # The repo reaches a child process as argv; a blank or non-string value
+        # would either become the literal 'None' or silently vanish.
+        raise ValueError(
+            f"repo must be a non-empty string, got {repo!r}")
     named, signal, key = split_fingerprint(fingerprint,
                                            detector_id=detector.id)
     values = {
@@ -184,10 +277,12 @@ def expand(detector, *, repo, fingerprint):
         "key": key,
         "fingerprint": fingerprint,
     }
-    return tuple(
-        _PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], chunk)
-        for chunk in detector.command
-    )
+    argv = []
+    for chunk in detector.command:
+        parts = [values[value] if kind == _PLACEHOLDER else value
+                 for kind, value in _tokens(chunk)]
+        argv.append("".join(parts))
+    return tuple(argv)
 
 
 # ── the registry ────────────────────────────────────────────────
@@ -196,16 +291,20 @@ def expand(detector, *, repo, fingerprint):
 def register(detector, registry=None):
     """Declare ``detector`` in ``registry`` (default :data:`REGISTRY`).
 
-    Returns the detector so a declaration reads as a value. Two entries for one
-    id are refused: the sweep resolves an id to exactly one command, and a silent
+    Returns the detector so a declaration reads as a value. Re-declaring an
+    *equal* detector is idempotent (a module reload re-runs the declaration with
+    an equal, not identical, object); a *different* command for the same id is
+    refused, because the sweep resolves an id to exactly one command and a silent
     last-one-wins would make which check ran depend on import order.
     """
     if not isinstance(detector, Detector):
         raise TypeError(f"register() needs a Detector, got {type(detector)!r}")
     target = REGISTRY if registry is None else registry
-    if target.get(detector.id, detector) is not detector:
-        raise ValueError(f"detector {detector.id!r} is already declared — "
-                         "an id must resolve to exactly one command")
+    existing = target.get(detector.id)
+    if existing is not None and existing != detector:
+        raise ValueError(f"detector {detector.id!r} is already declared with a "
+                         "different command — an id must resolve to exactly "
+                         "one command")
     target[detector.id] = detector
     return detector
 
