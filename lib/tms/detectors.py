@@ -6,10 +6,55 @@ still says the bug is gone. That makes the *invocation* part of the register's
 soundness, so it is a declared interface — an id resolves to an argv — rather
 than a line of shell someone grew in a cron file.
 
-The result contract (exit `0` = the condition is **present**, exit `1` =
-**absent**, anything else = **broken**) is this module's sibling concern:
-a declaration can be written down without ever running anything, and this part
-of `#159` is deliberately pure — no database, no clock, no cluster, no process.
+The result contract
+-------------------
+
+=====================  ==========================================
+exit                   means
+=====================  ==========================================
+``0``                  the condition is **present** — the defect is
+                       back (a regression, if it was verified)
+``1``                  the condition is **absent** — checked, clear
+anything else          the check itself is **broken**: a crash, a
+                       usage error, a timeout, a signal, or a
+                       command that could not be spawned
+=====================  ==========================================
+
+Why the third arm exists, and why it is not "absent": a check that could not
+answer has not told us the bug is gone. Folding "broken" into "absent" reports
+a healthy sweep over defects nothing re-checked — the `unsupported-assertion`
+shape (`silent-success-failure-patterns`) this register exists to kill. So a
+broken check files a defect **against the detector**; it never marks a defect
+regressed and it never counts as checked-and-clear.
+
+Exit `1` rather than the conventional `0`-for-clear is deliberate: the check is
+a *predicate for the defect*, and the fleet's checks are already shaped that
+way (`check-deploy-drift.sh` exits non-zero when drift is found). A contract
+that said "0 = fine" would make every adapter invert a boolean and get it wrong
+once.
+
+**The trap that contract sets for Python detectors.** An uncaught Python
+exception exits `1`, and `1` here means "the defect is gone" — so a traceback, an
+`ImportError` under cron, or a `KeyError` in a rule would be read as a healthy
+fix. Every Python detector must therefore catch its own failures and answer `2`:
+
+::
+
+    try:
+        ...the check...
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(2)
+
+`1` is only ever a definitive negative answer from a check that ran to
+completion. Both live detectors in ``tms/producers`` do this, and
+``test_*_check_mode_exits_2_when_the_check_cannot_run`` pins it.
+
+Nothing here touches a database, a clock or a cluster. This module decides one
+thing — what a check answered — and the sweep decides what that answer means. A
+check's captured output is decoded with ``errors="replace"`` and its stdin is
+``/dev/null``: a detector that emits a stray byte, or waits on a terminal, must
+not be able to take the nightly sweep down with it.
 
 Why the argv is a template, not a command line
 ----------------------------------------------
@@ -73,9 +118,28 @@ row instead of counting it checked-and-clear.
 
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 
 # ── vocabularies ─────────────────────────────────────────────────
+
+#: The condition the detector watches is present again.
+PRESENT = "present"
+#: The detector ran and the condition is gone.
+ABSENT = "absent"
+#: The detector could not answer; nothing may be concluded about the bug.
+BROKEN = "broken"
+
+RESULTS = (PRESENT, ABSENT, BROKEN)
+
+#: Exit-status mapping — the whole contract, in one place.
+EXIT_PRESENT = 0
+EXIT_ABSENT = 1
+
+#: Why a result is ``broken``. Printed and filed, so an operator can tell a crash
+#: from a hang from a command that is not installed.
+REASON_TIMEOUT = "timeout"
+REASON_SPAWN_FAILURE = "spawn-failure"
 
 #: Declared placeholders. Expanding anything else is a declaration bug.
 PLACEHOLDERS = frozenset({"detector", "repo", "signal", "key", "fingerprint"})
@@ -318,3 +382,148 @@ def declared(registry=None):
     """Every declared detector, id-ordered (stable output for docs and reports)."""
     target = REGISTRY if registry is None else registry
     return tuple(target[key] for key in sorted(target))
+
+
+# ── the result of one invocation ─────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class DetectorResult:
+    """What one invocation of one check answered.
+
+    ``result`` is always one of :data:`RESULTS`; ``exit_code`` is ``None`` only
+    when there was no exit status to have (a spawn failure or a timeout). Nothing
+    here is a database fact — the sweep turns ``PRESENT`` into a write, ``BROKEN``
+    into a filing against the detector, and ``ABSENT`` into neither.
+    """
+
+    result: str
+    detector: str
+    argv: tuple
+    exit_code: int | None = None
+    reason: str | None = None
+    stdout: str = ""
+    stderr: str = ""
+
+    def __post_init__(self):
+        if self.result not in RESULTS:
+            raise ValueError(f"result must be one of {list(RESULTS)}, "
+                             f"got {self.result!r}")
+        object.__setattr__(self, "argv", tuple(self.argv))
+
+    @property
+    def present(self):
+        return self.result == PRESENT
+
+    @property
+    def absent(self):
+        return self.result == ABSENT
+
+    @property
+    def broken(self):
+        return self.result == BROKEN
+
+    def as_dict(self):
+        return {
+            "result": self.result,
+            "detector": self.detector,
+            "argv": list(self.argv),
+            "exit_code": self.exit_code,
+            "reason": self.reason,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+        }
+
+    def __str__(self):
+        parts = [self.result, f"detector={self.detector}"]
+        if self.exit_code is not None:
+            parts.append(f"exit={self.exit_code}")
+        if self.reason:
+            parts.append(f"reason={self.reason}")
+        return " ".join(parts)
+
+
+# ── invocation ───────────────────────────────────────────────────────
+
+
+def _environment(enviro=None):
+    """The child environment: ours, with ``lib/`` importable and only once.
+
+    Pre-pended rather than appended so a stale ``PYTHONPATH`` pointing at another
+    checkout of this package cannot shadow the installed one, and de-duplicated
+    so repeated invocations in one process do not grow the value without bound.
+    """
+    env = dict(os.environ if enviro is None else enviro)
+    existing = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep)
+                if entry]
+    root = lib_root()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [root] + [entry for entry in existing if entry != root])
+    return env
+
+
+def _run(argv, timeout, env):
+    """Default runner: argv, no shell, captured output, bounded by ``timeout``.
+
+    Three deliberate details:
+
+    * ``errors="replace"`` — a check's stdout is bytes, and a detector that emits
+      invalid UTF-8 (a binary artifact in a message, a truncated traceback) must
+      not raise ``UnicodeDecodeError`` out of the module and kill the sweep.
+    * ``stdin=subprocess.DEVNULL`` — under cron the inherited stdin is
+      /dev/null anyway, but an interactive `tms defect sweep` would hand a check
+      the operator's terminal, and a check that reads stdin would hold the run.
+    * ``check=False`` — a failing check is an answer, not an exception.
+    """
+    completed = subprocess.run(  # noqa: S603 — argv tuple, never a shell
+        list(argv), capture_output=True, text=True, errors="replace",
+        timeout=timeout, env=env, stdin=subprocess.DEVNULL, check=False,
+    )
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def _text(value):
+    """``TimeoutExpired`` can hand back bytes; the rest of the fleet reads str."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+def run_detector(detector, *, repo, fingerprint, runner=None, env=None):
+    """Invoke one declared detector and map its exit status to the contract.
+
+    ``runner`` is ``(argv, timeout, env) -> (returncode, stdout, stderr)`` and is
+    injected by every test in this repo's suite, so the contract is pinned without
+    spawning a process. Raising, timing out, or exiting outside ``{0, 1}`` all
+    become ``broken`` — never ``absent``.
+    """
+    argv = expand(detector, repo=repo, fingerprint=fingerprint)
+    child_env = _environment(env)
+    run = runner or _run
+    try:
+        returncode, stdout, stderr = run(argv, detector.timeout, child_env)
+    except subprocess.TimeoutExpired as exc:
+        return DetectorResult(
+            BROKEN, detector.id, argv, exit_code=None, reason=REASON_TIMEOUT,
+            stdout=_text(exc.stdout), stderr=_text(exc.stderr))
+    except OSError as exc:
+        return DetectorResult(
+            BROKEN, detector.id, argv, exit_code=None,
+            reason=REASON_SPAWN_FAILURE, stderr=str(exc))
+
+    returncode = int(returncode)
+    if returncode == EXIT_PRESENT:
+        result, reason = PRESENT, None
+    elif returncode == EXIT_ABSENT:
+        result, reason = ABSENT, None
+    elif returncode < 0:
+        # Killed by a signal (OOM, SIGSEGV, a stray SIGTERM): the check was
+        # interrupted, which is not an answer about the bug.
+        result, reason = BROKEN, f"signal-{abs(returncode)}"
+    else:
+        result, reason = BROKEN, f"exit-{returncode}"
+    return DetectorResult(result, detector.id, argv, exit_code=returncode,
+                          reason=reason, stdout=_text(stdout),
+                          stderr=_text(stderr))
